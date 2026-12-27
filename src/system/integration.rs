@@ -31,6 +31,19 @@ fn percentage(readings: &[BatteryInfo]) -> Option<u8> {
         .min()
 }
 
+// BlueZ may miss the first InterfacesAdded while registering the provider.
+fn should_announce(published: bool, missing: bool, tick: u64) -> bool {
+    !published || (missing && tick % 50 == 0)
+}
+
+#[test]
+fn retry_only_when_bluez_has_no_battery() {
+    assert!(should_announce(false, false, 10));
+    assert!(!should_announce(true, true, 20));
+    assert!(should_announce(true, true, 50));
+    assert!(!should_announce(true, false, 50));
+}
+
 pub fn start(managers: Managers) {
     let runtime = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
@@ -46,10 +59,15 @@ fn serve(
     publish_battery: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let session = Connection::new_session()?;
-    if session.request_name("com.vitalyart.AirpodsDriver", false, false, true)?
+    let mut retries = 0;
+    while session.request_name("com.vitalyart.AirpodsDriver", false, false, true)?
         != dbus::blocking::stdintf::org_freedesktop_dbus::RequestNameReply::PrimaryOwner
     {
-        return Err("Desktop API name is already owned".into());
+        if retries == 10 {
+            return Err("Desktop API name is already owned".into());
+        }
+        retries += 1;
+        std::thread::sleep(Duration::from_millis(200));
     }
     let command_managers = managers.clone();
     let command_runtime = runtime.clone();
@@ -157,10 +175,10 @@ fn serve(
             "GetManagedObjects",
             (),
         ) else {
-            registered.clear();
+            // A failed query does not invalidate an existing registration.
             continue;
         };
-        let owner = connection
+        let Ok((owner,)) = connection
             .with_proxy(
                 "org.freedesktop.DBus",
                 "/org/freedesktop/DBus",
@@ -171,17 +189,22 @@ fn serve(
                 "GetNameOwner",
                 ("org.bluez",),
             )
-            .map(|v| v.0)
-            .unwrap_or_default();
+        else {
+            continue;
+        };
+        registered.retain(|adapter, name| {
+            name.as_str() == owner.as_str()
+                && bluez
+                    .get(&Path::new(adapter.clone()).unwrap())
+                    .is_some_and(|i| i.contains_key("org.bluez.BatteryProviderManager1"))
+        });
+        let mut missing = std::collections::HashSet::new();
         let mut next = Objects::new();
         for (adapter, interfaces) in &bluez {
             if !interfaces.contains_key("org.bluez.BatteryProviderManager1") {
                 continue;
             }
             if registered.get(&adapter.to_string()) != Some(&owner) {
-                if tick % 300 != 10 {
-                    continue;
-                }
                 let result: Result<(), _> = connection
                     .with_proxy("org.bluez", adapter.clone(), Duration::from_secs(2))
                     .method_call(
@@ -211,9 +234,11 @@ fn serve(
             });
             for (address, manager) in live {
                 let device = format!("{adapter}/dev_{}", address.replace(':', "_"));
-                let connected = bluez
-                    .get(&Path::new(device.clone()).unwrap())
-                    .and_then(|i| i.get("org.bluez.Device1"))
+                let Some(device_interfaces) = bluez.get(&Path::new(device.clone()).unwrap()) else {
+                    continue;
+                };
+                let connected = device_interfaces
+                    .get("org.bluez.Device1")
                     .and_then(|p| p.get("Connected"))
                     .and_then(|v| v.0.as_i64())
                     .is_some_and(|v| v != 0);
@@ -233,15 +258,16 @@ fn serve(
                         "Source".into(),
                         Variant(Box::new("Airpods Driver".to_string())),
                     );
-                    next.insert(
-                        Path::new(format!(
-                            "{ROOT}/{}/dev_{}",
-                            adapter.rsplit('/').next().unwrap(),
-                            address.replace(':', "_")
-                        ))
-                        .unwrap(),
-                        HashMap::from([(PROVIDER.into(), props)]),
-                    );
+                    let path = Path::new(format!(
+                        "{ROOT}/{}/dev_{}",
+                        adapter.rsplit('/').next().unwrap(),
+                        address.replace(':', "_")
+                    ))
+                    .unwrap();
+                    if !device_interfaces.contains_key("org.bluez.Battery1") {
+                        missing.insert(path.clone());
+                    }
+                    next.insert(path, HashMap::from([(PROVIDER.into(), props)]));
                 }
             }
         }
@@ -260,7 +286,8 @@ fn serve(
             }
         }
         for (path, interfaces) in &next {
-            if !current.contains_key(path) {
+            if should_announce(current.contains_key(path), missing.contains(path), tick) {
+                log::info!("Announcing battery provider {path}");
                 let _ = connection.send(
                     dbus::Message::new_signal(
                         ROOT,
