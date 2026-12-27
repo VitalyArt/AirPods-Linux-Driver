@@ -49,9 +49,10 @@ permit provider registration. Availability varies with the installed BlueZ
 build and configuration. The application does not enable experimental BlueZ
 features, change system policy, or override another battery source. The desktop
 decides how to display BlueZ battery information. On Ubuntu, check Settings →
-Power for the headphone battery; the Bluetooth menu may omit the percentage. Registration failures are
-logged and retried approximately every 30 seconds, including after a BlueZ
-restart. Other application features continue when registration is unavailable.
+Power for the headphone battery; the Bluetooth menu may omit the percentage. The driver retries
+registration on each poll (roughly once a second) and limits recurring warnings
+to once every 30 seconds. If BlueZ still lacks Battery1 for a connected device
+with a valid reading, the driver repeats InterfacesAdded every five seconds. Other application features continue when registration is unavailable.
 
 Flatpak packaging permits ownership of the session API name and already grants
 access to BlueZ; host system policy still applies.

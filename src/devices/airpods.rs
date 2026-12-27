@@ -29,8 +29,16 @@ impl AirPodsDevice {
     ) -> Self {
         info!("Creating new AirPodsDevice for {}", mac_address);
         let mut aacp_manager = AACPManager::new();
-        aacp_manager.connect(mac_address).await;
-
+        // The previous process may still be releasing the control channel.
+        for attempt in 0..3 {
+            if attempt > 0 {
+                sleep(Duration::from_secs(attempt)).await;
+            }
+            aacp_manager.connect(mac_address).await;
+            if aacp_manager.state.lock().await.sender.is_some() {
+                break;
+            }
+        }
 
         if let Some(handle) = &tray_handle {
             handle
@@ -58,6 +66,23 @@ impl AirPodsDevice {
         if let Err(e) = aacp_manager.send_notification_request().await {
             error!("Failed to request notifications: {}", e);
         }
+
+        let notifications = aacp_manager.clone();
+        crate::utils::device_store::spawn(mac_address.to_string(), async move {
+            for delay in [3, 10] {
+                sleep(Duration::from_secs(delay)).await;
+                {
+                    let state = notifications.state.lock().await;
+                    if state.sender.is_none() || !state.battery_info.is_empty() {
+                        return;
+                    }
+                }
+                info!("No battery report yet, requesting notifications again");
+                if let Err(e) = notifications.send_notification_request().await {
+                    error!("Failed to request notifications: {e}");
+                }
+            }
+        });
 
         info!("sending some packet");
         if let Err(e) = aacp_manager.send_some_packet().await {
