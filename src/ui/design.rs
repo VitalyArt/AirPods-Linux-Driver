@@ -110,17 +110,12 @@ pub fn setting<'a>(
     } else {
         toggle
     };
+    let mut labels = column![text(title).size(14)].spacing(5).width(Length::Fill);
+    if !description.is_empty() {
+        labels = labels.push(muted(description));
+    }
     super::focus::control(
-        card(
-            row![
-                column![text(title).size(14), muted(description)]
-                    .spacing(5)
-                    .width(Length::Fill),
-                Space::new().width(8),
-                toggle
-            ]
-            .align_y(iced::Center),
-        ),
+        card(row![labels, Space::new().width(8), toggle].align_y(iced::Center)),
         keyboard_action,
     )
 }
@@ -174,13 +169,7 @@ pub fn showcase<'a>(
     over_ear: bool,
     animation: Option<Illustration>,
 ) -> Element<'a, Message> {
-    let picture = if over_ear {
-        iced::widget::svg(iced::widget::svg::Handle::from_memory(
-            include_bytes!("../../assets/ui/max.svg").as_slice(),
-        ))
-    } else {
-        headphones()
-    };
+    let picture = device_picture(over_ear);
     let mut layers = iced::widget::stack![picture.width(208).height(106)];
     if let Some(Illustration::Search(phase)) = animation {
         let mut rings = String::from(
@@ -229,27 +218,39 @@ pub fn showcase<'a>(
     container(content)
         .padding(16)
         .center_x(Length::Fill)
-        .style(|theme: &Theme| {
-            let colors = if theme.palette().background.r < 0.2 {
-                [0x313860, 0x523449, 0x372820]
-            } else {
-                [0xbfcefc, 0xf2e4fc, 0xffdbc0]
-            };
-            let mut gradient = iced::gradient::Linear::new(iced::Radians(2.15));
-            for (index, c) in colors.into_iter().enumerate() {
-                gradient = gradient.add_stop(
-                    index as f32 / 2.,
-                    Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8),
-                );
-            }
-            container::Style {
-                background: Some(Background::Gradient(gradient.into())),
-                border: Border {
-                    radius: 17.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        })
+        .style(showcase_style)
         .into()
+}
+
+pub fn device_picture<'a>(over_ear: bool) -> iced::widget::Svg<'a> {
+    if over_ear {
+        iced::widget::svg(iced::widget::svg::Handle::from_memory(
+            include_bytes!("../../assets/ui/max.svg").as_slice(),
+        ))
+    } else {
+        headphones()
+    }
+}
+
+pub fn showcase_style(theme: &Theme) -> container::Style {
+    let colors = if theme.palette().background.r < 0.2 {
+        [0x313860, 0x523449, 0x372820]
+    } else {
+        [0xbfcefc, 0xf2e4fc, 0xffdbc0]
+    };
+    let mut gradient = iced::gradient::Linear::new(iced::Radians(2.15));
+    for (index, c) in colors.into_iter().enumerate() {
+        gradient = gradient.add_stop(
+            index as f32 / 2.,
+            Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8),
+        );
+    }
+    container::Style {
+        background: Some(Background::Gradient(gradient.into())),
+        border: Border {
+            radius: 17.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }

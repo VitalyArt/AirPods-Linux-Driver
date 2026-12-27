@@ -57,6 +57,7 @@ enum Setup {
 
 pub struct App {
     panel: Option<window::Id>,
+    panel_device: Option<String>,
     panel_focused: bool,
     setup: Setup,
     setup_target: Option<(String, String)>,
@@ -198,6 +199,7 @@ impl App {
         (
             Self {
                 panel: None,
+                panel_device: None,
                 panel_focused: false,
                 setup: Setup::Waiting,
                 setup_target: None,
@@ -323,7 +325,7 @@ impl App {
             self.rename.clear();
         }
         self.pairing_error = None;
-        Task::none()
+        self.refresh_tray()
     }
     fn landing_tab(&self) -> Tab {
         if self.devices.len() != 1 && self.bluetooth_state.connected_devices.is_empty() {
@@ -357,25 +359,59 @@ impl App {
         };
         Task::batch([close, open])
     }
-    fn toggle_panel(&mut self) -> Task<Message> {
+    fn toggle_panel(&mut self, x: i32, y: i32, device: Option<bluer::Address>) -> Task<Message> {
         if let Some(id) = self.panel.take() {
             return window::close(id);
         }
+        self.open_panel(Some((x, y)), device)
+    }
+    fn open_panel(
+        &mut self,
+        anchor: Option<(i32, i32)>,
+        device: Option<bluer::Address>,
+    ) -> Task<Message> {
+        self.panel_device = device.map(|address| address.to_string());
+        if let Some(id) = self.panel {
+            return window::gain_focus(id);
+        }
         let settings = window::Settings {
-            size: Size::new(364., 376.),
+            size: PANEL_SIZE,
             min_size: None,
             decorations: false,
             resizable: false,
             level: window::Level::AlwaysOnTop,
             position: window::Position::SpecificWith(|size, screen| {
-                iced::Point::new((screen.width - size.width - 16.).max(0.), 48.)
+                panel_position(size, screen, None)
             }),
             ..window_settings()
         };
         let (id, task) = window::open(settings);
         self.panel_focused = false;
         self.panel = Some(id);
-        task.map(|_| Message::TrayUpdated)
+        // iced only accepts a non-capturing function for the initial position.
+        // Query the logical monitor size once the native window exists.
+        task.then(move |id| match anchor {
+            Some(point) if point != (0, 0) => {
+                window::monitor_size(id).then(move |screen| match screen {
+                    Some(screen) => {
+                        window::scale_factor(id).then(move |scale| {
+                            // X11 supplies root-window pixels, iced uses logical coordinates.
+                            let anchor = if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                                (
+                                    (point.0 as f32 / scale).round() as i32,
+                                    (point.1 as f32 / scale).round() as i32,
+                                )
+                            } else {
+                                point
+                            };
+                            window::move_to(id, panel_position(PANEL_SIZE, screen, Some(anchor)))
+                        })
+                    }
+                    None => Task::none(),
+                })
+            }
+            _ => Task::none(),
+        })
     }
     fn title(&self, _: window::Id) -> String {
         "Airpods Driver".into()
@@ -397,9 +433,20 @@ impl App {
             return Task::none();
         };
         let mode = self.tray_text_mode;
+        let names = self
+            .devices
+            .iter()
+            .map(|(id, d)| (id.clone(), d.name.clone()))
+            .collect();
         Task::perform(
             async move {
-                handle.0.update(move |tray| tray.text_mode = mode).await;
+                handle
+                    .0
+                    .update(move |tray| {
+                        tray.text_mode = mode;
+                        tray.device_names = names;
+                    })
+                    .await;
             },
             |_| Message::TrayUpdated,
         )
@@ -1007,8 +1054,12 @@ impl App {
                         Task::perform(wait_for_message(self.ui_rx.clone()), |m| m),
                     ])
                 }
-                BluetoothUIMessage::TogglePanel => Task::batch([
-                    self.toggle_panel(),
+                BluetoothUIMessage::OpenPanel(device) => Task::batch([
+                    self.open_panel(None, device),
+                    Task::perform(wait_for_message(self.ui_rx.clone()), |m| m),
+                ]),
+                BluetoothUIMessage::TogglePanel(x, y, device) => Task::batch([
+                    self.toggle_panel(x, y, device),
                     Task::perform(wait_for_message(self.ui_rx.clone()), |m| m),
                 ]),
                 BluetoothUIMessage::OpenWindow => Task::batch([
@@ -1103,7 +1154,7 @@ impl App {
                         _ => {}
                     }
 
-                    Task::batch(vec![wait_task])
+                    Task::batch([wait_task, self.refresh_tray()])
                 }
                 BluetoothUIMessage::DeviceDisconnected(mac) => {
                     let ui_rx = Arc::clone(&self.ui_rx);
@@ -1420,33 +1471,56 @@ impl App {
 
     fn panel_view(&self) -> Element<'_, Message> {
         let mut body = column![].spacing(10);
+        let connected = &self.bluetooth_state.connected_devices;
         let current = self
-            .selected_device
+            .panel_device
             .as_ref()
-            .filter(|id| self.bluetooth_state.connected_devices.contains(id))
-            .or_else(|| self.bluetooth_state.connected_devices.first());
+            .or(self.selected_device.as_ref())
+            .filter(|id| connected.contains(id))
+            .or_else(|| connected.first());
         if let Some(id) = current {
+            let state = match self.device_states.get(id) {
+                Some(DeviceState::AirPods(state)) => Some(state),
+                _ => None,
+            };
             let name = self
                 .devices
                 .get(id)
                 .map(|d| d.name.as_str())
+                .or_else(|| state.map(|s| s.device_name.as_str()))
                 .unwrap_or("AirPods");
+            let over_ear = state.is_some_and(|s| {
+                s.battery
+                    .iter()
+                    .any(|b| b.component == crate::bluetooth::aacp::BatteryComponent::Headphone)
+            });
+            let busy = self.pending.contains_key(id);
+            let title = text(panel_title(name))
+                .size(15)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .width(Length::Fill);
             body = body.push(
-                row![
-                    text(name).size(16).width(Length::Fill),
-                    link("Open  ›", Message::OpenMain),
-                    link("×", Message::NavigateBack)
-                ]
-                .align_y(Center),
+                container(
+                    row![
+                        device_picture(over_ear)
+                            .width(if over_ear { 90 } else { 68 })
+                            .height(if over_ear { 92 } else { 42 }),
+                        column![title, muted(if busy { "Updating…" } else { "Connected" })]
+                            .spacing(3)
+                            .width(Length::Fill),
+                        link("Open  ›", Message::OpenMain),
+                        link("×", Message::NavigateBack)
+                    ]
+                    .spacing(4)
+                    .align_y(Center),
+                )
+                .padding([10, 8])
+                .style(showcase_style),
             );
-            if let Some(DeviceState::AirPods(state)) = self.device_states.get(id) {
+            if let Some(state) = state {
                 body = body
-                    .push(super::airpods::battery_view(&state.battery))
-                    .push(super::airpods::controls(
-                        id,
-                        state,
-                        self.pending.contains_key(id),
-                    ));
+                    .push(super::airpods::battery_cards(&state.battery, true))
+                    .push(super::airpods::listening_controls(id, state, busy, true));
             } else {
                 body = body.push(muted("Reading device information…"));
             }
@@ -1456,8 +1530,12 @@ impl App {
         } else {
             body = body
                 .push(showcase("AirPods".into(), "Not connected", false, None))
+                .push(
+                    container(muted("Connect your AirPods in Bluetooth settings."))
+                        .center_x(Length::Fill),
+                )
                 .push(action("Open AirPods Driver", Some(Message::OpenMain), true))
-                .push(link("Close", Message::NavigateBack));
+                .push(container(link("Close", Message::NavigateBack)).center_x(Length::Fill));
         }
         scrollable(body.padding(14).width(Length::Fill))
             .height(Length::Fill)
@@ -1939,6 +2017,47 @@ impl App {
     }
 }
 
+const PANEL_SIZE: Size = Size::new(364., 376.);
+fn panel_title(name: &str) -> String {
+    use ab_glyph::{Font, FontRef, ScaleFont};
+    let font = FontRef::try_from_slice(include_bytes!("../../assets/font/DejaVuSans.ttf"))
+        .expect("bundled font");
+    let scaled = font.as_scaled(15.);
+    let mut width = 0.;
+    let mut title = String::new();
+    for c in name.chars().filter(|c| !c.is_control()) {
+        width += scaled.h_advance(scaled.glyph_id(c)).max(4.);
+        if width > 115. {
+            title.push('…');
+            break;
+        }
+        title.push(c);
+    }
+    title
+}
+fn panel_position(size: Size, screen: Size, anchor: Option<(i32, i32)>) -> iced::Point {
+    let right = (screen.width - size.width).max(0.);
+    let bottom = (screen.height - size.height).max(0.);
+    let Some((x, y)) = anchor.filter(|&(x, y)| {
+        (x, y) != (0, 0)
+            && x >= 0
+            && y >= 0
+            && (x as f32) < screen.width
+            && (y as f32) < screen.height
+    }) else {
+        return iced::Point::new((right - 16.).max(0.), 48_f32.min(bottom));
+    };
+    let (x, y) = (x as f32, y as f32);
+    let top = if y + 28. + size.height <= screen.height {
+        y + 28.
+    } else {
+        y - size.height - 28.
+    };
+    iced::Point::new(
+        (x - size.width / 2.).clamp(0., right),
+        top.clamp(0., bottom),
+    )
+}
 fn window_settings() -> window::Settings {
     let mut settings = window::Settings {
         size: Size::new(460., 640.),
@@ -2218,11 +2337,33 @@ mod tests {
         assert_eq!(app.selected_tab, Tab::Devices);
     }
     #[test]
+    fn opening_panel_twice_preserves_window_and_target() {
+        let mut app = app();
+        let target = "11:22:33:44:55:66".parse().unwrap();
+        let _ = app.open_panel(None, Some(target));
+        let id = app.panel.unwrap();
+        let _ = app.open_panel(None, Some(target));
+        assert_eq!(app.panel, Some(id));
+        assert_eq!(app.panel_device, Some(target.to_string()));
+        let _ = app.toggle_panel(10, 10, None);
+        assert!(app.panel.is_none());
+    }
+    #[test]
+    fn panel_fits_screen_and_handles_missing_coordinates() {
+        let position = |p| panel_position(PANEL_SIZE, Size::new(1280., 800.), p);
+        assert_eq!(position(Some((0, 0))), position(None));
+        assert_eq!(position(Some((-1, 20))), position(None));
+        assert_eq!(position(Some((1270, 790))), iced::Point::new(916., 386.));
+        assert_eq!(position(Some((10, 15))), iced::Point::new(0., 43.));
+        assert_eq!(panel_title("AirPods Pro"), "AirPods Pro");
+        assert!(panel_title(&"Я".repeat(100)).ends_with('…'));
+    }
+    #[test]
     fn panel_close_does_not_hide_main_window() {
         let mut app = app();
         let main = window::Id::unique();
         app.window = Some(main);
-        let _ = app.toggle_panel();
+        let _ = app.toggle_panel(0, 0, None);
         let panel = app.panel.unwrap();
         let _ = app.update(Message::PanelFocus(panel, false));
         assert_eq!(app.panel, Some(panel));

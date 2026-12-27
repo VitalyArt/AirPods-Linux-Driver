@@ -6,6 +6,7 @@ use crate::ui::messages::BluetoothUIMessage;
 
 #[derive(Debug, Default)]
 pub struct MyTray {
+    pub device_names: std::collections::HashMap<String, String>,
     pub device_address: Option<bluer::Address>,
     pub text_mode: bool,
     pub conversation_detect_enabled: Option<bool>,
@@ -25,9 +26,9 @@ pub struct MyTray {
 }
 
 impl ksni::Tray for MyTray {
-    fn activate(&mut self, _x: i32, _y: i32) {
+    fn activate(&mut self, x: i32, y: i32) {
         if let Some(tx) = &self.ui_tx {
-            let _ = tx.send(BluetoothUIMessage::TogglePanel);
+            let _ = tx.send(BluetoothUIMessage::TogglePanel(x, y, self.device_address));
         }
     }
     fn id(&self) -> String {
@@ -67,16 +68,28 @@ impl ksni::Tray for MyTray {
             }
         }
         ToolTip {
-            title: "Airpods Driver · AirPods".into(),
+            title: self.device_label(),
             description: lines.join("\n"),
             ..Default::default()
         }
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::*;
+        let target = self.device_address;
         let mut menu = vec![
             StandardItem {
-                label: "Open Airpods Driver".into(),
+                label: "Open Quick Panel".into(),
+                icon_data: menu_icon(MenuIcon::Panel),
+                activate: Box::new(|tray: &mut Self| {
+                    if let Some(tx) = &tray.ui_tx {
+                        let _ = tx.send(BluetoothUIMessage::OpenPanel(tray.device_address));
+                    }
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Open AirPods Driver".into(),
                 icon_data: menu_icon(MenuIcon::App),
                 activate: Box::new(|tray: &mut Self| {
                     if let Some(tx) = &tray.ui_tx {
@@ -88,11 +101,15 @@ impl ksni::Tray for MyTray {
             .into(),
             MenuItem::Separator,
             info_item(
-                if self.connected {
-                    "AirPods · Connected"
-                } else {
-                    "AirPods · Not connected"
-                },
+                &format!(
+                    "{} · {}",
+                    self.device_label(),
+                    if self.connected {
+                        "Connected"
+                    } else {
+                        "Not connected"
+                    }
+                ),
                 MenuIcon::App,
             ),
         ];
@@ -120,6 +137,9 @@ impl ksni::Tray for MyTray {
                     // ksni checks each option's index; no match means no selected mode.
                     selected,
                     select: Box::new(move |tray: &mut Self, index| {
+                        if tray.device_address != target {
+                            return;
+                        }
                         if let Some((_, value, _)) = commands.get(index) {
                             if *value != 1 || tray.allow_off_option == Some(1) {
                                 tray.send_menu_command(
@@ -141,25 +161,31 @@ impl ksni::Tray for MyTray {
                 }
                 .into(),
             );
-            menu.push(MenuItem::Separator);
-            menu.push(
-                CheckmarkItem {
-                    label: "Conversation Awareness".into(),
-                    icon_data: menu_icon(MenuIcon::Conversation),
-                    checked: self.conversation_detect_enabled.unwrap_or(false),
-                    enabled: self.controls_ready() && self.conversation_detect_enabled.is_some(),
-                    activate: Box::new(|tray: &mut Self| {
-                        if let Some(enabled) = tray.conversation_detect_enabled {
-                            tray.send_menu_command(
-                                ControlCommandIdentifiers::ConversationDetectConfig,
-                                if enabled { 2 } else { 1 },
-                            );
-                        }
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
+            if !self.over_ear() {
+                menu.push(MenuItem::Separator);
+                menu.push(
+                    CheckmarkItem {
+                        label: "Conversation Awareness".into(),
+                        icon_data: menu_icon(MenuIcon::Conversation),
+                        checked: self.conversation_detect_enabled.unwrap_or(false),
+                        enabled: self.controls_ready()
+                            && self.conversation_detect_enabled.is_some(),
+                        activate: Box::new(move |tray: &mut Self| {
+                            if tray.device_address != target {
+                                return;
+                            }
+                            if let Some(enabled) = tray.conversation_detect_enabled {
+                                tray.send_menu_command(
+                                    ControlCommandIdentifiers::ConversationDetectConfig,
+                                    if enabled { 2 } else { 1 },
+                                );
+                            }
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
             if !self.controls_ready() {
                 menu.push(info_item("Controls unavailable", MenuIcon::Off));
             }
@@ -169,7 +195,7 @@ impl ksni::Tray for MyTray {
         menu.extend([
             MenuItem::Separator,
             StandardItem {
-                label: "Quit Airpods Driver".into(),
+                label: "Quit AirPods Driver".into(),
                 icon_data: menu_icon(MenuIcon::Quit),
                 activate: Box::new(|_| std::process::exit(0)),
                 ..Default::default()
@@ -311,7 +337,7 @@ fn render_icon(state: VisualState, text_mode: bool, size: u32) -> RgbaImage {
         VisualState::Disconnected => (None, false),
         VisualState::Connected { level, charging } => (level, charging),
     };
-    if text_mode {
+    if text_mode && state != VisualState::Disconnected {
         use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
         let font = FontRef::try_from_slice(include_bytes!("../../assets/font/DejaVuSans.ttf"))
             .expect("bundled font");
@@ -392,20 +418,20 @@ fn render_icon(state: VisualState, text_mode: bool, size: u32) -> RgbaImage {
         if level.is_none() && state != VisualState::Disconnected && !charging {
             paint_shape(
                 &mut img,
-                |x, y| ((x - 52.).powi(2) + (y - 51.).powi(2)).sqrt() - 5.,
+                |x, y| ((x - 52.).powi(2) + (y - 51.).powi(2)).sqrt() - 6.,
                 PAPER,
                 1.8,
             );
             paint_shape(
                 &mut img,
-                |x, y| ((x - 52.).powi(2) + (y - 51.).powi(2)).sqrt() - 2.4,
+                |x, y| ((x - 52.).powi(2) + (y - 51.).powi(2)).sqrt() - 3.2,
                 INK,
                 0.,
             );
         } else if level.is_some_and(|v| v <= 20) && !charging {
             paint_shape(
                 &mut img,
-                |x, y| ((x - 52.).powi(2) + (y - 51.).powi(2)).sqrt() - 4.5,
+                |x, y| ((x - 52.).powi(2) + (y - 51.).powi(2)).sqrt() - 6.0,
                 AMBER,
                 1.8,
             );
@@ -431,7 +457,12 @@ fn render_icon(state: VisualState, text_mode: bool, size: u32) -> RgbaImage {
                 (52., 44.),
             ]
         };
-        paint_shape(&mut img, |x, y| polygon_distance(x, y, &bolt), PAPER, 1.8);
+        paint_shape(
+            &mut img,
+            |x, y| polygon_distance(x, y, &bolt),
+            Rgba([97, 232, 171, 255]),
+            2.,
+        );
     }
     image::imageops::resize(&img, size, size, image::imageops::FilterType::Lanczos3)
 }
@@ -588,6 +619,24 @@ mod tests {
         );
     }
     #[test]
+    fn icon_states_are_distinct_at_every_tray_size() {
+        for size in [16, 22, 24, 32, 48, 64] {
+            for text in [false, true] {
+                let draw = |level, charging| {
+                    render_icon(VisualState::Connected { level, charging }, text, size)
+                };
+                assert_ne!(
+                    draw(None, false),
+                    render_icon(VisualState::Disconnected, text, size)
+                );
+                assert_ne!(draw(Some(0), false), draw(None, false));
+                assert_ne!(draw(Some(20), false), draw(Some(21), false));
+                assert_ne!(draw(Some(20), true), draw(Some(20), false));
+                assert!(draw(Some(100), false).pixels().any(|p| p[3] > 200));
+            }
+        }
+    }
+    #[test]
     fn numerical_extremes_and_unknown_are_visible_without_clipping() {
         for level in [None, Some(0), Some(99), Some(100)] {
             let img = render_icon(
@@ -608,6 +657,7 @@ mod tests {
 #[repr(usize)]
 enum MenuIcon {
     App,
+    Panel,
     Battery,
     Charging,
     Noise,
@@ -627,6 +677,13 @@ fn info_item(label: &str, icon: MenuIcon) -> ksni::MenuItem<MyTray> {
     .into()
 }
 impl MyTray {
+    fn device_label(&self) -> String {
+        self.device_address
+            .and_then(|address| self.device_names.get(&address.to_string()))
+            .filter(|name| !name.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| "AirPods".into())
+    }
     fn controls_ready(&self) -> bool {
         self.connected && self.command_tx.as_ref().is_some_and(|tx| !tx.is_closed())
     }
@@ -637,12 +694,17 @@ impl MyTray {
             }
         }
     }
+    fn over_ear(&self) -> bool {
+        self.battery_headphone.is_some() || self.battery_headphone_status.is_some()
+    }
     fn listening_options(&self) -> Vec<(&'static str, u8, MenuIcon)> {
         let mut options = vec![
             ("Noise Cancellation", 2, MenuIcon::Noise),
             ("Transparency", 3, MenuIcon::Transparency),
-            ("Adaptive", 4, MenuIcon::Adaptive),
         ];
+        if !self.over_ear() {
+            options.push(("Adaptive", 4, MenuIcon::Adaptive));
+        }
         if self.allow_off_option == Some(1) {
             options.push(("Off", 1, MenuIcon::Off));
         }
@@ -650,25 +712,19 @@ impl MyTray {
     }
     fn battery_components(&self) -> Vec<(&'static str, Option<u8>, Option<BatteryStatus>)> {
         let mut items = Vec::new();
-        if self.battery_headphone.is_some() || self.battery_headphone_status.is_some() {
+        if self.over_ear() {
             items.push((
                 "Headphones",
                 self.battery_headphone,
                 self.battery_headphone_status,
             ));
-        }
-        if items.is_empty()
-            || self.battery_l.is_some()
-            || self.battery_r.is_some()
-            || self.battery_l_status.is_some()
-            || self.battery_r_status.is_some()
-        {
+        } else {
             items.extend([
                 ("Left", self.battery_l, self.battery_l_status),
                 ("Right", self.battery_r, self.battery_r_status),
+                ("Case", self.battery_c, self.battery_c_status),
             ]);
         }
-        items.push(("Case", self.battery_c, self.battery_c_status));
         items
     }
 }
@@ -678,6 +734,7 @@ fn menu_icon(kind: MenuIcon) -> Vec<u8> {
     ICONS.get_or_init(|| {
         [
             MenuIcon::App,
+            MenuIcon::Panel,
             MenuIcon::Battery,
             MenuIcon::Charging,
             MenuIcon::Noise,
@@ -711,6 +768,10 @@ fn render_menu_icon(kind: MenuIcon, size: u32) -> RgbaImage {
             let line = |a, b| capsule(x, y, a, b, 1.8);
             match kind {
                 MenuIcon::App => buds(x, y),
+                MenuIcon::Panel => line((10., 20.), (54., 20.))
+                    .min(line((10., 44.), (54., 44.)))
+                    .min(ring(x, y, 23., 20., 6.))
+                    .min(ring(x, y, 41., 44., 6.)),
                 MenuIcon::Battery => {
                     let rect = line((12., 20.), (48., 20.))
                         .min(line((12., 44.), (48., 44.)))
@@ -778,9 +839,46 @@ mod menu_tests {
     #[test]
     fn primary_activation_requests_the_compact_panel() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut tray = MyTray { ui_tx: Some(tx), ..Default::default() };
-        tray.activate(0, 0);
-        assert!(matches!(rx.try_recv(), Ok(BluetoothUIMessage::TogglePanel)));
+        let mut tray = MyTray {
+            ui_tx: Some(tx),
+            ..Default::default()
+        };
+        tray.activate(12, 34);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BluetoothUIMessage::TogglePanel(12, 34, None))
+        ));
+    }
+    #[test]
+    fn menu_opens_panel_for_tracked_device() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tray = MyTray {
+            ui_tx: Some(tx),
+            ..Default::default()
+        };
+        let address = "11:22:33:44:55:66".parse().unwrap();
+        tray.connect(address);
+        let MenuItem::Standard(item) = tray.menu().remove(0) else {
+            panic!()
+        };
+        (item.activate)(&mut tray);
+        assert!(matches!(rx.try_recv(),Ok(BluetoothUIMessage::OpenPanel(Some(a))) if a==address));
+    }
+    #[test]
+    fn max_omits_earbud_only_controls_and_case() {
+        let tray = MyTray {
+            connected: true,
+            battery_headphone: Some(80),
+            ..Default::default()
+        };
+        assert_eq!(tray.battery_components().len(), 1);
+        assert_eq!(group(&tray).options.len(), 2);
+        assert!(
+            !tray
+                .menu()
+                .iter()
+                .any(|i| matches!(i, MenuItem::Checkmark(_)))
+        );
     }
     fn group(tray: &MyTray) -> ksni::menu::RadioGroup<MyTray> {
         tray.menu()
@@ -842,6 +940,17 @@ mod menu_tests {
         assert!(rx.try_recv().is_err());
     }
     #[test]
+    fn old_menu_does_not_send_commands_to_another_pair() {
+        let mut tray = MyTray::default();
+        tray.connect("11:22:33:44:55:66".parse().unwrap());
+        let modes = group(&tray);
+        tray.connect("11:22:33:44:55:77".parse().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tray.command_tx = Some(tx);
+        (modes.select)(&mut tray, 0);
+        assert!(rx.try_recv().is_err());
+    }
+    #[test]
     fn disconnected_menu_omits_controls_and_stale_battery() {
         let tray = MyTray {
             battery_l: Some(82),
@@ -867,6 +976,7 @@ mod menu_tests {
     fn embedded_menu_icons_are_valid_transparent_pngs() {
         for kind in [
             MenuIcon::App,
+            MenuIcon::Panel,
             MenuIcon::Battery,
             MenuIcon::Charging,
             MenuIcon::Noise,
