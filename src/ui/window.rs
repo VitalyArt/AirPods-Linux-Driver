@@ -2,11 +2,11 @@ use crate::bluetooth::aacp::{AACPEvent, ControlCommandIdentifiers};
 use crate::bluetooth::managers::DeviceManagers;
 use crate::bluetooth::proximity::NearbyAirPods;
 use crate::devices::enums::*;
+use crate::system::updates;
 use crate::ui::design::*;
 use crate::ui::messages::BluetoothUIMessage;
 use crate::utils::{MyTheme, get_app_settings_path};
-use crate::system::updates;
-use iced::widget::{Space, column, container, markdown, row, scrollable, text, text_input};
+use iced::widget::{column, container, markdown, row, scrollable, text, text_input};
 use iced::{
     Center, Element, Font, Length, Settings, Size, Subscription, Task, Theme, daemon, window,
 };
@@ -44,7 +44,24 @@ pub fn start_ui(
     .run()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Setup {
+    Waiting,
+    Idle,
+    Prepare,
+    Search,
+    Pairing,
+    Done,
+    Failed,
+}
+
 pub struct App {
+    panel: Option<window::Id>,
+    panel_focused: bool,
+    setup: Setup,
+    setup_target: Option<(String, String)>,
+    search_start: std::time::Instant,
+    phase: f32,
     window: Option<window::Id>,
     nearby: HashMap<String, NearbyAirPods>,
     connecting: HashSet<String>,
@@ -67,7 +84,6 @@ pub struct App {
     tray_text_mode: bool,
     stem_control: bool,
     rename: String,
-    about_open: bool,
     pending: HashMap<String, u64>,
     next_command: u64,
     event_versions: HashMap<(String, u8), u64>,
@@ -93,6 +109,8 @@ pub enum Tab {
     Device,
     Settings,
     DeviceSettings,
+    Rename,
+    About,
 }
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -104,6 +122,11 @@ pub enum Command {
 }
 #[derive(Debug, Clone)]
 pub enum Message {
+    StartSetup,
+    Search,
+    Frame,
+    OpenMain,
+    PanelFocus(window::Id, bool),
     AutostartChanged(bool),
     AutostartLoaded(Result<bool, String>),
     CheckUpdates,
@@ -131,7 +154,7 @@ pub enum Message {
     WindowOpened(window::Id),
     WindowClosed(window::Id),
     SelectTab(Tab),
-    SelectDevice(DeviceChoice),
+    SelectDevice(String),
     ThemeSelected(MyTheme),
     CopyToClipboard(String),
     BluetoothMessage(BluetoothUIMessage),
@@ -139,21 +162,9 @@ pub enum Message {
     StemControlChanged(bool),
     RenameEdited(String),
     CancelRename,
-    ToggleAbout,
     Run(String, Command),
     CommandFinished(String, u64, u64, Command, Result<(), String>),
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeviceChoice {
-    id: String,
-    label: String,
-}
-impl std::fmt::Display for DeviceChoice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.label)
-    }
-}
-
 impl App {
     fn new(
         rx: Arc<Mutex<UnboundedReceiver<BluetoothUIMessage>>>,
@@ -186,6 +197,12 @@ impl App {
             .or_else(|| devices.keys().min().cloned());
         (
             Self {
+                panel: None,
+                panel_focused: false,
+                setup: Setup::Waiting,
+                setup_target: None,
+                search_start: std::time::Instant::now(),
+                phase: 0.,
                 devices,
                 window: id,
                 nearby: HashMap::new(),
@@ -216,7 +233,6 @@ impl App {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
                 rename: String::new(),
-                about_open: false,
                 pending: HashMap::new(),
                 next_command: 0,
                 event_versions: HashMap::new(),
@@ -233,7 +249,24 @@ impl App {
                 update_progress: Arc::new(std::sync::Mutex::new(String::new())),
                 update_last_attempt: 0,
             },
-            Task::batch([open, Task::perform(async { tokio::task::spawn_blocking(crate::system::autostart::initialize).await.map_err(|e| e.to_string()).and_then(|v| v) }, Message::AutostartLoaded), Task::perform(wait_for_message(rx), |m| m), if check_updates { Task::done(Message::CheckUpdates) } else { Task::none() }]),
+            Task::batch([
+                open,
+                Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(crate::system::autostart::initialize)
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|v| v)
+                    },
+                    Message::AutostartLoaded,
+                ),
+                Task::perform(wait_for_message(rx), |m| m),
+                if check_updates {
+                    Task::done(Message::CheckUpdates)
+                } else {
+                    Task::none()
+                },
+            ]),
         )
     }
     fn apply_devices(&mut self, devices: HashMap<String, DeviceData>) -> Task<Message> {
@@ -260,6 +293,12 @@ impl App {
             }
         }
         self.devices = devices;
+        if self.setup == Setup::Prepare
+            && !self.devices.is_empty()
+            && self.selected_device.is_none()
+        {
+            self.setup = Setup::Idle;
+        }
         if self
             .selected_device
             .as_ref()
@@ -275,14 +314,68 @@ impl App {
                         .then(a.cmp(b))
                 })
                 .map(|(id, _)| id.clone());
-            if self.selected_tab != Tab::Devices {
-                self.selected_tab = Tab::Device;
+            if matches!(
+                self.selected_tab,
+                Tab::Device | Tab::DeviceSettings | Tab::Rename | Tab::About
+            ) {
+                self.selected_tab = self.landing_tab();
             }
-            self.about_open = false;
             self.rename.clear();
         }
         self.pairing_error = None;
         Task::none()
+    }
+    fn landing_tab(&self) -> Tab {
+        if self.devices.len() != 1 && self.bluetooth_state.connected_devices.is_empty() {
+            Tab::Devices
+        } else {
+            Tab::Device
+        }
+    }
+    fn finish_startup(&mut self) {
+        if self.setup == Setup::Waiting {
+            self.setup = if self.devices.is_empty() {
+                Setup::Prepare
+            } else {
+                Setup::Idle
+            };
+            self.selected_tab = self.landing_tab();
+        }
+    }
+    fn open_main(&mut self) -> Task<Message> {
+        let close = self
+            .panel
+            .take()
+            .map(window::close)
+            .unwrap_or_else(Task::none);
+        let open = if let Some(id) = self.window {
+            window::gain_focus(id)
+        } else {
+            let (id, task) = window::open(window_settings());
+            self.window = Some(id);
+            task.map(Message::WindowOpened)
+        };
+        Task::batch([close, open])
+    }
+    fn toggle_panel(&mut self) -> Task<Message> {
+        if let Some(id) = self.panel.take() {
+            return window::close(id);
+        }
+        let settings = window::Settings {
+            size: Size::new(364., 376.),
+            min_size: None,
+            decorations: false,
+            resizable: false,
+            level: window::Level::AlwaysOnTop,
+            position: window::Position::SpecificWith(|size, screen| {
+                iced::Point::new((screen.width - size.width - 16.).max(0.), 48.)
+            }),
+            ..window_settings()
+        };
+        let (id, task) = window::open(settings);
+        self.panel_focused = false;
+        self.panel = Some(id);
+        task.map(|_| Message::TrayUpdated)
     }
     fn title(&self, _: window::Id) -> String {
         "Airpods Driver".into()
@@ -313,117 +406,206 @@ impl App {
     }
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::OpenMain => self.open_main(),
+            Message::PanelFocus(id, focused) => {
+                // X11 may report an initial Unfocused before the first focus event.
+                if self.panel == Some(id) {
+                    if self.panel_focused && !focused {
+                        self.panel = None;
+                        return window::close(id);
+                    }
+                    self.panel_focused = focused;
+                }
+                Task::none()
+            }
+            Message::Frame => {
+                self.phase = (self.phase + 1.) % 40.;
+                Task::none()
+            }
+            Message::StartSetup | Message::Search => {
+                self.setup = if matches!(message, Message::StartSetup) {
+                    Setup::Prepare
+                } else {
+                    Setup::Search
+                };
+                self.setup_target = None;
+                self.selected_tab = Tab::Devices;
+                self.search_start = std::time::Instant::now();
+                iced::widget::operation::snap_to("main-scroll", scrollable::RelativeOffset::START)
+            }
             Message::AutostartChanged(value) => {
-                if self.autostart_busy { return Task::none(); }
+                if self.autostart_busy {
+                    return Task::none();
+                }
                 self.autostart_busy = true;
                 self.autostart_error = None;
-                Task::perform(async move {
-                    tokio::task::spawn_blocking(move || crate::system::autostart::set_enabled(value))
-                        .await.map_err(|e| e.to_string()).and_then(|v| v)
-                }, Message::AutostartLoaded)
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            crate::system::autostart::set_enabled(value)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|v| v)
+                    },
+                    Message::AutostartLoaded,
+                )
             }
             Message::AutostartLoaded(result) => {
                 self.autostart_busy = false;
                 match result {
-                    Ok(value) => { self.autostart_enabled = value; self.autostart_error = None; }
-                    Err(error) => self.autostart_error = Some(format!("Could not configure autostart: {error}")),
+                    Ok(value) => {
+                        self.autostart_enabled = value;
+                        self.autostart_error = None;
+                    }
+                    Err(error) => {
+                        self.autostart_error =
+                            Some(format!("Could not configure autostart: {error}"))
+                    }
                 }
                 Task::none()
             }
 
             Message::AutomaticUpdates(value) => {
                 self.update_preferences.automatic = value;
-                if let Err(e) = self.update_preferences.save() { self.update_status = format!("Could not save update preferences: {e}"); }
+                if let Err(e) = self.update_preferences.save() {
+                    self.update_status = format!("Could not save update preferences: {e}");
+                }
                 Task::none()
             }
             Message::PreviewUpdates(value) => {
-                if self.update_busy { return Task::none(); }
+                if self.update_busy {
+                    return Task::none();
+                }
                 self.update_preferences.preview = value;
                 self.update_available = None;
                 self.update_notes.clear();
                 self.update_prepared = None;
-                if let Err(e) = self.update_preferences.save() { self.update_status = format!("Could not save update preferences: {e}"); }
+                if let Err(e) = self.update_preferences.save() {
+                    self.update_status = format!("Could not save update preferences: {e}");
+                }
                 Task::done(Message::CheckUpdates)
             }
             Message::UpdateTick => {
                 if self.update_busy {
                     if let Ok(progress) = self.update_progress.lock() {
-                        if !progress.is_empty() { self.update_status = progress.clone(); }
+                        if !progress.is_empty() {
+                            self.update_status = progress.clone();
+                        }
                     }
                 }
-                if self.update_preferences.due() && updates::now().saturating_sub(self.update_last_attempt) >= 3600 {
+                if self.update_preferences.due()
+                    && updates::now().saturating_sub(self.update_last_attempt) >= 3600
+                {
                     return Task::done(Message::CheckUpdates);
                 }
                 Task::none()
             }
             Message::CheckUpdates => {
-                if self.update_busy || self.update_installed || self.update_prepared.is_some() { return Task::none(); }
+                if self.update_busy || self.update_installed || self.update_prepared.is_some() {
+                    return Task::none();
+                }
                 self.update_busy = true;
                 self.update_last_attempt = updates::now();
                 self.update_status = "Checking for updates…".into();
-                if let Ok(mut progress) = self.update_progress.lock() { progress.clear(); }
-                Task::perform(updates::check(self.update_package.clone(), self.update_preferences.preview), Message::UpdatesChecked)
+                if let Ok(mut progress) = self.update_progress.lock() {
+                    progress.clear();
+                }
+                Task::perform(
+                    updates::check(self.update_package.clone(), self.update_preferences.preview),
+                    Message::UpdatesChecked,
+                )
             }
             Message::UpdatesChecked(result) => {
                 self.update_busy = false;
                 match result {
                     Ok(available) => {
-                        self.update_notes = available.as_ref()
+                        self.update_notes = available
+                            .as_ref()
                             .map(|update| super::release_notes::parse(&update.notes))
                             .unwrap_or_default();
                         self.update_preferences.last_check = updates::now();
-                        self.update_status = available.as_ref().map(|u| format!("Update available: {}", u.version)).unwrap_or_else(|| "You’re up to date.".into());
+                        self.update_status = available
+                            .as_ref()
+                            .map(|u| format!("Update available: {}", u.version))
+                            .unwrap_or_else(|| "You’re up to date.".into());
                         self.update_available = available;
-                        if let Err(e) = self.update_preferences.save() { self.update_status.push_str(&format!(" Could not save last check: {e}")); }
+                        if let Err(e) = self.update_preferences.save() {
+                            self.update_status
+                                .push_str(&format!(" Could not save last check: {e}"));
+                        }
                     }
                     Err(e) => self.update_status = format!("Could not check for updates: {e}"),
                 }
                 Task::none()
             }
             Message::OpenUpdates => {
+                self.setup = Setup::Idle;
                 self.selected_tab = Tab::Settings;
                 iced::widget::operation::snap_to_end("main-scroll")
             }
             Message::OpenReleaseLink(url) => {
-                if reqwest::Url::parse(&url).is_ok_and(|url| matches!(url.scheme(), "https" | "http")) {
-                    return Task::perform(async move {
-                        let mut command = if std::path::Path::new("/.flatpak-info").exists() {
-                            let mut command = tokio::process::Command::new("flatpak-spawn");
-                            command.args(["--host", "xdg-open"]);
-                            command
-                        } else {
-                            let mut command = tokio::process::Command::new("xdg-open");
-                            // The desktop browser must use host libraries, not those
-                            // bundled by the AppImage launcher.
-                            if std::env::var_os("APPIMAGE").is_some()
-                                || std::env::var_os("APPDIR").is_some()
-                            {
-                                command.env_remove("LD_LIBRARY_PATH");
-                                command.env_remove("LD_PRELOAD");
+                if reqwest::Url::parse(&url)
+                    .is_ok_and(|url| matches!(url.scheme(), "https" | "http"))
+                {
+                    return Task::perform(
+                        async move {
+                            let mut command = if std::path::Path::new("/.flatpak-info").exists() {
+                                let mut command = tokio::process::Command::new("flatpak-spawn");
+                                command.args(["--host", "xdg-open"]);
+                                command
+                            } else {
+                                let mut command = tokio::process::Command::new("xdg-open");
+                                // The desktop browser must use host libraries, not those
+                                // bundled by the AppImage launcher.
+                                if std::env::var_os("APPIMAGE").is_some()
+                                    || std::env::var_os("APPDIR").is_some()
+                                {
+                                    command.env_remove("LD_LIBRARY_PATH");
+                                    command.env_remove("LD_PRELOAD");
+                                }
+                                command
+                            };
+                            match command.arg(&url).status().await {
+                                Ok(status) if status.success() => {}
+                                Ok(status) => error!("Could not open release link {url}: {status}"),
+                                Err(error) => error!("Could not open release link {url}: {error}"),
                             }
-                            command
-                        };
-                        match command.arg(&url).status().await {
-                            Ok(status) if status.success() => {}
-                            Ok(status) => error!("Could not open release link {url}: {status}"),
-                            Err(error) => error!("Could not open release link {url}: {error}"),
-                        }
-                    }, |_| Message::TrayUpdated);
+                        },
+                        |_| Message::TrayUpdated,
+                    );
                 }
                 Task::none()
             }
             Message::DownloadUpdate => {
-                if self.update_busy || self.update_installed { return Task::none(); }
-                if self.update_prepared.is_some() { return Task::none(); }
-                let Some(available) = self.update_available.clone() else { return Task::none() };
+                if self.update_busy || self.update_installed {
+                    return Task::none();
+                }
+                if self.update_prepared.is_some() {
+                    return Task::none();
+                }
+                let Some(available) = self.update_available.clone() else {
+                    return Task::none();
+                };
                 self.update_busy = true;
                 self.update_status = "Downloading update…".into();
-                if let Ok(mut progress) = self.update_progress.lock() { progress.clear(); }
-                Task::perform(updates::prepare(self.update_package.clone(), available, self.update_progress.clone()), Message::UpdateDownloaded)
+                if let Ok(mut progress) = self.update_progress.lock() {
+                    progress.clear();
+                }
+                Task::perform(
+                    updates::prepare(
+                        self.update_package.clone(),
+                        available,
+                        self.update_progress.clone(),
+                    ),
+                    Message::UpdateDownloaded,
+                )
             }
             Message::UpdateDownloaded(result) => {
                 self.update_busy = false;
-                if let Ok(mut progress) = self.update_progress.lock() { progress.clear(); }
+                if let Ok(mut progress) = self.update_progress.lock() {
+                    progress.clear();
+                }
                 match result {
                     Ok(prepared) => {
                         self.update_prepared = Some(prepared);
@@ -434,17 +616,29 @@ impl App {
                 Task::none()
             }
             Message::InstallUpdate => {
-                if self.update_busy || self.update_installed { return Task::none(); }
-                let Some(prepared) = self.update_prepared.clone() else { return Task::none() };
+                if self.update_busy || self.update_installed {
+                    return Task::none();
+                }
+                let Some(prepared) = self.update_prepared.clone() else {
+                    return Task::none();
+                };
                 self.update_busy = true;
-                self.update_status = "Installing update… Confirm any system authorization prompt.".into();
-                if let Ok(mut progress) = self.update_progress.lock() { progress.clear(); }
-                Task::perform(updates::install(prepared, self.update_progress.clone()), Message::UpdateInstalled)
+                self.update_status =
+                    "Installing update… Confirm any system authorization prompt.".into();
+                if let Ok(mut progress) = self.update_progress.lock() {
+                    progress.clear();
+                }
+                Task::perform(
+                    updates::install(prepared, self.update_progress.clone()),
+                    Message::UpdateInstalled,
+                )
             }
             Message::UpdateInstalled(result) => {
                 self.update_busy = false;
                 self.update_prepared = None;
-                if let Ok(mut progress) = self.update_progress.lock() { progress.clear(); }
+                if let Ok(mut progress) = self.update_progress.lock() {
+                    progress.clear();
+                }
                 match result {
                     Ok(()) => {
                         self.update_installed = true;
@@ -456,23 +650,30 @@ impl App {
                 Task::none()
             }
             Message::RestartAfterUpdate => {
-                if !self.update_installed || self.update_busy { return Task::none(); }
+                if !self.update_installed || self.update_busy {
+                    return Task::none();
+                }
                 self.update_busy = true;
                 self.update_status = "Update installed. Restarting…".into();
-                Task::perform(crate::system::restart::after_update(self.update_package.clone()), Message::RestartFinished)
+                Task::perform(
+                    crate::system::restart::after_update(self.update_package.clone()),
+                    Message::RestartFinished,
+                )
             }
             Message::RestartFinished(result) => {
                 self.update_busy = false;
                 match result {
                     Ok(()) => iced::exit(),
                     Err(error) => {
-                        self.update_status = format!("Update installed, but automatic restart failed: {error}. Try Restart or reopen the app.");
+                        self.update_status = format!(
+                            "Update installed, but automatic restart failed: {error}. Try Restart or reopen the app."
+                        );
                         Task::none()
                     }
                 }
             }
             Message::RequestForget(mac) => {
-                if self.devices.contains_key(&mac) {
+                if self.devices.contains_key(&mac) && !self.forgetting.contains(&mac) {
                     self.forget_confirm = Some(mac);
                 }
                 Task::none()
@@ -521,6 +722,16 @@ impl App {
                 Task::none()
             }
             Message::NavigateBack => {
+                if let Some(id) = self.panel.take() {
+                    return window::close(id);
+                }
+                if matches!(self.selected_tab, Tab::Rename | Tab::About) {
+                    return self.update(Message::SelectTab(Tab::DeviceSettings));
+                }
+                if self.selected_tab == Tab::Devices && self.setup != Setup::Idle {
+                    self.setup = Setup::Idle;
+                    return Task::none();
+                }
                 if self
                     .forget_confirm
                     .as_ref()
@@ -537,17 +748,31 @@ impl App {
                 if self.connecting.contains(&id) {
                     return Task::none();
                 }
-                let device = self.nearby.get(&id);
-                let Some(address) = device.and_then(|d| d.connect_address.clone()) else {
+                let saved = self.devices.contains_key(&id);
+                let address = if saved {
+                    id.clone()
+                } else if let Some(address) =
+                    self.nearby.get(&id).and_then(|d| d.connect_address.clone())
+                {
+                    address
+                } else {
                     return Task::none();
                 };
+                if !saved {
+                    self.setup = Setup::Pairing;
+                    self.setup_target = Some((id.clone(), address.clone()));
+                }
+                if saved {
+                    self.selected_device = Some(id.clone());
+                    self.save_settings();
+                }
                 self.connecting.insert(id.clone());
                 self.errors.remove(&id);
                 Task::perform(
                     async move {
                         let target = address.clone();
                         let result = crate::utils::device_store::run(address, async move {
-                            crate::bluetooth::le::connect_airpods(&target).await
+                            crate::bluetooth::le::connect_airpods(&target, !saved).await
                         })
                         .await
                         .unwrap_or_else(|| {
@@ -561,6 +786,20 @@ impl App {
             Message::ConnectFinished(id, result) => {
                 if !self.connecting.remove(&id) {
                     return Task::none();
+                }
+                if self.setup == Setup::Pairing
+                    && let Some((target, address)) = &self.setup_target
+                    && target == &id
+                {
+                    self.setup = if result.is_ok() {
+                        Setup::Done
+                    } else {
+                        Setup::Failed
+                    };
+                    if result.is_ok() && self.devices.contains_key(address) {
+                        self.selected_device = Some(address.clone());
+                        self.save_settings();
+                    }
                 }
                 match result {
                     Ok(()) => {
@@ -588,20 +827,27 @@ impl App {
                 Task::none()
             }
             Message::WindowClosed(id) => {
+                if self.panel == Some(id) {
+                    self.panel = None;
+                }
                 if self.window == Some(id) {
                     self.window = None;
                 }
                 Task::none()
             }
             Message::SelectDevice(device) => {
-                self.selected_device = Some(device.id);
+                self.setup = Setup::Idle;
+                if !self.devices.contains_key(&device) {
+                    return Task::none();
+                }
+                self.selected_device = Some(device);
                 self.selected_tab = Tab::Device;
-                self.about_open = false;
                 self.save_settings();
                 Task::none()
             }
             Message::SelectTab(tab) => {
-                if tab == Tab::DeviceSettings {
+                self.setup = Setup::Idle;
+                if tab == Tab::Rename {
                     self.rename = self
                         .selected_device
                         .as_ref()
@@ -610,7 +856,7 @@ impl App {
                         .unwrap_or_default();
                 }
                 self.selected_tab = tab;
-                Task::none()
+                iced::widget::operation::snap_to("main-scroll", scrollable::RelativeOffset::START)
             }
             Message::ThemeSelected(theme) => {
                 self.selected_theme = theme;
@@ -632,20 +878,7 @@ impl App {
                 self.rename = value;
                 Task::none()
             }
-            Message::CancelRename => {
-                if let Some(DeviceState::AirPods(s)) = self
-                    .selected_device
-                    .as_ref()
-                    .and_then(|id| self.device_states.get(id))
-                {
-                    self.rename = s.device_name.clone();
-                }
-                Task::none()
-            }
-            Message::ToggleAbout => {
-                self.about_open = !self.about_open;
-                Task::none()
-            }
+            Message::CancelRename => self.update(Message::SelectTab(Tab::DeviceSettings)),
             Message::Run(mac, command) => {
                 if self.pending.contains_key(&mac)
                     || !self.bluetooth_state.connected_devices.contains(&mac)
@@ -711,126 +944,139 @@ impl App {
                                 }
                             }
                             self.rename = name;
+                            if self.selected_tab == Tab::Rename
+                                && self.selected_device.as_ref() == Some(&mac)
+                            {
+                                self.selected_tab = Tab::DeviceSettings;
+                            }
                         }
                     }
                 }
                 Task::none()
             }
-            Message::BluetoothMessage(ui_message) => {
-                match ui_message {
-                    BluetoothUIMessage::DevicesChanged(devices) => {
-                        let previous = self.selected_device.clone();
-                        let close = self.apply_devices(devices);
-                        if self.selected_device != previous {
-                            self.save_settings();
-                        }
-                        Task::batch([
-                            close,
-                            Task::perform(wait_for_message(self.ui_rx.clone()), |m| m),
-                        ])
+            Message::BluetoothMessage(ui_message) => match ui_message {
+                BluetoothUIMessage::DevicesChanged(devices) => {
+                    let previous = self.selected_device.clone();
+                    let close = self.apply_devices(devices);
+                    if self.selected_device != previous {
+                        self.save_settings();
                     }
-                    BluetoothUIMessage::PairingError(error) => {
-                        self.pairing_error = Some(error);
-                        Task::perform(wait_for_message(self.ui_rx.clone()), |m| m)
+                    Task::batch([
+                        close,
+                        Task::perform(wait_for_message(self.ui_rx.clone()), |m| m),
+                    ])
+                }
+                BluetoothUIMessage::PairingError(error) => {
+                    self.pairing_error = Some(error);
+                    self.finish_startup();
+                    Task::perform(wait_for_message(self.ui_rx.clone()), |m| m)
+                }
+                BluetoothUIMessage::PairingReady => {
+                    self.finish_startup();
+                    self.pairing_error = None;
+                    Task::perform(wait_for_message(self.ui_rx.clone()), |m| m)
+                }
+
+                BluetoothUIMessage::DiscoveryReady => {
+                    if self.discovery_error.take().is_some() {
+                        self.search_start = std::time::Instant::now();
                     }
-                    BluetoothUIMessage::PairingReady => {
-                        self.pairing_error = None;
-                        Task::perform(wait_for_message(self.ui_rx.clone()), |m| m)
+                    Task::perform(wait_for_message(self.ui_rx.clone()), |m| m)
+                }
+                BluetoothUIMessage::NearbyAirPods(device) => {
+                    self.discovery_error = None;
+                    let wait = Task::perform(wait_for_message(self.ui_rx.clone()), |m| m);
+                    self.receive_nearby(device);
+                    wait
+                }
+                BluetoothUIMessage::NearbyLost(id) => {
+                    self.nearby.remove(&id);
+                    Task::perform(wait_for_message(self.ui_rx.clone()), |m| m)
+                }
+                BluetoothUIMessage::DiscoveryError(error) => {
+                    self.discovery_error = Some(error);
+                    self.finish_startup();
+                    self.nearby.clear();
+                    Task::perform(wait_for_message(self.ui_rx.clone()), |m| m)
+                }
+
+                BluetoothUIMessage::TrayReady(handle) => {
+                    self.tray_handle = Some(handle);
+                    Task::batch([
+                        self.refresh_tray(),
+                        Task::perform(wait_for_message(self.ui_rx.clone()), |m| m),
+                    ])
+                }
+                BluetoothUIMessage::TogglePanel => Task::batch([
+                    self.toggle_panel(),
+                    Task::perform(wait_for_message(self.ui_rx.clone()), |m| m),
+                ]),
+                BluetoothUIMessage::OpenWindow => Task::batch([
+                    self.open_main(),
+                    Task::perform(wait_for_message(self.ui_rx.clone()), |m| m),
+                ]),
+                BluetoothUIMessage::DeviceConnected(mac) => {
+                    if !crate::utils::device_store::read().is_ok_and(|d| d.contains_key(&mac)) {
+                        return Task::perform(wait_for_message(self.ui_rx.clone()), |m| m);
                     }
 
-                    BluetoothUIMessage::DiscoveryReady => {
-                        self.discovery_error = None;
-                        Task::perform(wait_for_message(self.ui_rx.clone()), |m| m)
+                    let ui_rx = Arc::clone(&self.ui_rx);
+                    let wait_task = Task::perform(wait_for_message(ui_rx), |msg| msg);
+                    debug!(
+                        "Device connected: {}. Adding to connected devices list",
+                        mac
+                    );
+                    let mut already_connected = false;
+                    for device in &self.bluetooth_state.connected_devices {
+                        if device == &mac {
+                            already_connected = true;
+                            break;
+                        }
                     }
-                    BluetoothUIMessage::NearbyAirPods(device) => {
-                        self.discovery_error = None;
-                        let wait = Task::perform(wait_for_message(self.ui_rx.clone()), |m| m);
-                        self.receive_nearby(device);
-                        wait
-                    }
-                    BluetoothUIMessage::NearbyLost(id) => {
-                        self.nearby.remove(&id);
-                        Task::perform(wait_for_message(self.ui_rx.clone()), |m| m)
-                    }
-                    BluetoothUIMessage::DiscoveryError(error) => {
-                        self.discovery_error = Some(error);
-                        self.nearby.clear();
-                        Task::perform(wait_for_message(self.ui_rx.clone()), |m| m)
+                    if !already_connected {
+                        self.bluetooth_state.connected_devices.push(mac.clone());
                     }
 
-                    BluetoothUIMessage::TrayReady(handle) => {
-                        self.tray_handle = Some(handle);
-                        Task::batch([
-                            self.refresh_tray(),
-                            Task::perform(wait_for_message(self.ui_rx.clone()), |m| m),
-                        ])
+                    self.devices = read_devices();
+                    self.errors.remove(&mac);
+                    let requested = self
+                        .setup_target
+                        .as_ref()
+                        .is_some_and(|(_, addr)| addr == &mac)
+                        && matches!(self.setup, Setup::Pairing | Setup::Done);
+                    if requested
+                        || self
+                            .selected_device
+                            .as_ref()
+                            .is_none_or(|id| !self.bluetooth_state.connected_devices.contains(id))
+                    {
+                        self.selected_device = Some(mac.clone());
+                        self.save_settings();
                     }
-                    BluetoothUIMessage::OpenWindow => {
-                        let ui_rx = Arc::clone(&self.ui_rx);
-                        let wait_task = Task::perform(wait_for_message(ui_rx), |msg| msg);
-                        debug!("Opening main window...");
-                        if let Some(window_id) = self.window {
-                            Task::batch(vec![window::gain_focus(window_id), wait_task])
-                        } else {
-                            let settings = window_settings();
-                            let (new_window_task, open_task) = window::open(settings);
-                            self.window = Some(new_window_task);
-                            Task::batch(vec![open_task.map(Message::WindowOpened), wait_task])
-                        }
+
+                    if self.setup == Setup::Prepare && self.devices.len() == 1 {
+                        self.setup = Setup::Idle;
+                        self.selected_tab = Tab::Device;
                     }
-                    BluetoothUIMessage::DeviceConnected(mac) => {
-                        if !crate::utils::device_store::read().is_ok_and(|d| d.contains_key(&mac)) {
-                            return Task::perform(wait_for_message(self.ui_rx.clone()), |m| m);
-                        }
-
-                        let ui_rx = Arc::clone(&self.ui_rx);
-                        let wait_task = Task::perform(wait_for_message(ui_rx), |msg| msg);
-                        debug!(
-                            "Device connected: {}. Adding to connected devices list",
-                            mac
-                        );
-                        let mut already_connected = false;
-                        for device in &self.bluetooth_state.connected_devices {
-                            if device == &mac {
-                                already_connected = true;
-                                break;
-                            }
-                        }
-                        if !already_connected {
-                            self.bluetooth_state.connected_devices.push(mac.clone());
-                        }
-
-                        self.devices = read_devices();
-                        self.errors.remove(&mac);
-                        if self.selected_device.is_none()
-                            || !self
-                                .bluetooth_state
-                                .connected_devices
-                                .contains(self.selected_device.as_ref().unwrap())
-                        {
-                            self.selected_device = Some(mac.clone());
-                            self.save_settings();
-                        }
-
-                        let type_ = self.devices.get(&mac).map(|d| d.type_.clone());
-                        match type_ {
-                            Some(DeviceType::AirPods) => {
-                                let device_managers = self.device_managers.blocking_read();
-                                let Some(device_manager) = device_managers.get(&mac) else {
-                                    return wait_task;
-                                };
-                                let Some(aacp_manager) = device_manager.get_aacp() else {
-                                    return wait_task;
-                                };
-                                let aacp_manager_state = aacp_manager.state.clone();
-                                let state = aacp_manager_state.blocking_lock();
-                                debug!("AACP manager found for AirPods device {}", mac);
-                                let device_name = self
-                                    .devices
-                                    .get(&mac)
-                                    .map(|device| device.name.clone())
-                                    .unwrap_or_else(|| "Your headphones".into());
-                                self.device_states.insert(mac.clone(), DeviceState::AirPods(AirPodsState {
+                    let type_ = self.devices.get(&mac).map(|d| d.type_.clone());
+                    match type_ {
+                        Some(DeviceType::AirPods) => {
+                            let device_managers = self.device_managers.blocking_read();
+                            let Some(device_manager) = device_managers.get(&mac) else {
+                                return wait_task;
+                            };
+                            let Some(aacp_manager) = device_manager.get_aacp() else {
+                                return wait_task;
+                            };
+                            let aacp_manager_state = aacp_manager.state.clone();
+                            let state = aacp_manager_state.blocking_lock();
+                            debug!("AACP manager found for AirPods device {}", mac);
+                            let device_name = self
+                                .devices
+                                .get(&mac)
+                                .map(|device| device.name.clone())
+                                .unwrap_or_else(|| "Your headphones".into());
+                            self.device_states.insert(mac.clone(), DeviceState::AirPods(AirPodsState {
                                     device_name,
                                     battery: state.battery_info.clone(),
                                     noise_control_mode: state.control_command_status_list.iter().find_map(|status| {
@@ -853,130 +1099,145 @@ impl App {
                                         matches!(status.value.as_slice(), [0x01])
                                     }),
                                 }));
-                            }
-                            _ => {}
                         }
-
-                        Task::batch(vec![wait_task])
+                        _ => {}
                     }
-                    BluetoothUIMessage::DeviceDisconnected(mac) => {
-                        let ui_rx = Arc::clone(&self.ui_rx);
-                        let wait_task = Task::perform(wait_for_message(ui_rx), |msg| msg);
-                        debug!("Device disconnected: {}", mac);
 
-                        self.bluetooth_state
-                            .connected_devices
-                            .retain(|device| device != &mac);
+                    Task::batch(vec![wait_task])
+                }
+                BluetoothUIMessage::DeviceDisconnected(mac) => {
+                    let ui_rx = Arc::clone(&self.ui_rx);
+                    let wait_task = Task::perform(wait_for_message(ui_rx), |msg| msg);
+                    debug!("Device disconnected: {}", mac);
 
-                        self.device_states.remove(&mac);
+                    self.bluetooth_state
+                        .connected_devices
+                        .retain(|device| device != &mac);
 
-                        self.pending.remove(&mac);
-                        self.errors.insert(
-                            mac.clone(),
-                            "Device disconnected. Connect it in Bluetooth settings.".into(),
-                        );
-
-                        Task::batch(vec![wait_task])
+                    self.device_states.remove(&mac);
+                    if self.setup == Setup::Done
+                        && self
+                            .setup_target
+                            .as_ref()
+                            .is_some_and(|(_, addr)| addr == &mac)
+                    {
+                        self.setup = Setup::Idle;
+                        self.selected_tab = self.landing_tab();
                     }
-                    BluetoothUIMessage::AACPUIEvent(mac, event) => {
-                        let ui_rx = Arc::clone(&self.ui_rx);
-                        let wait_task = Task::perform(wait_for_message(ui_rx), |msg| msg);
-                        debug!("AACP UI Event for {}: {:?}", mac, event);
-                        if !self.bluetooth_state.connected_devices.contains(&mac) {
-                            return wait_task;
+                    self.pending.remove(&mac);
+                    self.errors.remove(&mac);
+                    if self.selected_device.as_ref() == Some(&mac) {
+                        if let Some(other) = self.bluetooth_state.connected_devices.first() {
+                            self.selected_device = Some(other.clone());
                         }
-                        if let AACPEvent::ControlCommand(status) = &event {
-                            *self
-                                .event_versions
-                                .entry((mac.clone(), status.identifier as u8))
-                                .or_default() += 1;
+                        if matches!(
+                            self.selected_tab,
+                            Tab::Device | Tab::DeviceSettings | Tab::Rename | Tab::About
+                        ) {
+                            self.selected_tab = self.landing_tab();
                         }
-                        match event {
-                            AACPEvent::ControlCommand(status) => match status.identifier {
-                                ControlCommandIdentifiers::ListeningMode => {
-                                    let mode = status
-                                        .value
-                                        .first()
-                                        .map(AirPodsNoiseControlMode::from_byte)
-                                        .unwrap_or(AirPodsNoiseControlMode::Transparency);
-                                    if let Some(DeviceState::AirPods(state)) =
-                                        self.device_states.get_mut(&mac)
-                                    {
-                                        state.noise_control_mode = mode;
-                                    }
-                                }
-                                ControlCommandIdentifiers::ConversationDetectConfig => {
-                                    let is_enabled = match status.value.as_slice() {
-                                        [0x01] => true,
-                                        [0x02] => false,
-                                        _ => {
-                                            error!(
-                                                "Unknown Conversation Detect Config value: {:?}",
-                                                status.value
-                                            );
-                                            false
-                                        }
-                                    };
-                                    if let Some(DeviceState::AirPods(state)) =
-                                        self.device_states.get_mut(&mac)
-                                    {
-                                        state.conversation_awareness_enabled = is_enabled;
-                                    }
-                                }
-                                ControlCommandIdentifiers::AdaptiveVolumeConfig => {
-                                    let is_enabled = match status.value.as_slice() {
-                                        [0x01] => true,
-                                        [0x02] => false,
-                                        _ => {
-                                            error!(
-                                                "Unknown Adaptive Volume Config value: {:?}",
-                                                status.value
-                                            );
-                                            false
-                                        }
-                                    };
-                                    if let Some(DeviceState::AirPods(state)) =
-                                        self.device_states.get_mut(&mac)
-                                    {
-                                        state.personalized_volume_enabled = is_enabled;
-                                    }
-                                }
-                                ControlCommandIdentifiers::AllowOffOption => {
-                                    let is_enabled = match status.value.as_slice() {
-                                        [0x01] => true,
-                                        [0x02] => false,
-                                        _ => {
-                                            error!(
-                                                "Unknown Allow Off Option value: {:?}",
-                                                status.value
-                                            );
-                                            false
-                                        }
-                                    };
-                                    if let Some(DeviceState::AirPods(state)) =
-                                        self.device_states.get_mut(&mac)
-                                    {
-                                        state.allow_off_mode = is_enabled;
-                                    }
-                                }
-                                _ => {
-                                    debug!("Unhandled Control Command Status: {:?}", status);
-                                }
-                            },
-                            AACPEvent::BatteryInfo(battery_info) => {
+                    }
+
+                    Task::batch(vec![wait_task])
+                }
+                BluetoothUIMessage::AACPUIEvent(mac, event) => {
+                    let ui_rx = Arc::clone(&self.ui_rx);
+                    let wait_task = Task::perform(wait_for_message(ui_rx), |msg| msg);
+                    debug!("AACP UI Event for {}: {:?}", mac, event);
+                    if !self.bluetooth_state.connected_devices.contains(&mac) {
+                        return wait_task;
+                    }
+                    if let AACPEvent::ControlCommand(status) = &event {
+                        *self
+                            .event_versions
+                            .entry((mac.clone(), status.identifier as u8))
+                            .or_default() += 1;
+                    }
+                    match event {
+                        AACPEvent::ControlCommand(status) => match status.identifier {
+                            ControlCommandIdentifiers::ListeningMode => {
+                                let mode = status
+                                    .value
+                                    .first()
+                                    .map(AirPodsNoiseControlMode::from_byte)
+                                    .unwrap_or(AirPodsNoiseControlMode::Transparency);
                                 if let Some(DeviceState::AirPods(state)) =
                                     self.device_states.get_mut(&mac)
                                 {
-                                    state.battery = battery_info;
-                                    debug!("Updated battery info for {}: {:?}", mac, state.battery);
+                                    state.noise_control_mode = mode;
                                 }
                             }
-                            _ => {}
+                            ControlCommandIdentifiers::ConversationDetectConfig => {
+                                let is_enabled = match status.value.as_slice() {
+                                    [0x01] => true,
+                                    [0x02] => false,
+                                    _ => {
+                                        error!(
+                                            "Unknown Conversation Detect Config value: {:?}",
+                                            status.value
+                                        );
+                                        false
+                                    }
+                                };
+                                if let Some(DeviceState::AirPods(state)) =
+                                    self.device_states.get_mut(&mac)
+                                {
+                                    state.conversation_awareness_enabled = is_enabled;
+                                }
+                            }
+                            ControlCommandIdentifiers::AdaptiveVolumeConfig => {
+                                let is_enabled = match status.value.as_slice() {
+                                    [0x01] => true,
+                                    [0x02] => false,
+                                    _ => {
+                                        error!(
+                                            "Unknown Adaptive Volume Config value: {:?}",
+                                            status.value
+                                        );
+                                        false
+                                    }
+                                };
+                                if let Some(DeviceState::AirPods(state)) =
+                                    self.device_states.get_mut(&mac)
+                                {
+                                    state.personalized_volume_enabled = is_enabled;
+                                }
+                            }
+                            ControlCommandIdentifiers::AllowOffOption => {
+                                let is_enabled = match status.value.as_slice() {
+                                    [0x01] => true,
+                                    [0x02] => false,
+                                    _ => {
+                                        error!(
+                                            "Unknown Allow Off Option value: {:?}",
+                                            status.value
+                                        );
+                                        false
+                                    }
+                                };
+                                if let Some(DeviceState::AirPods(state)) =
+                                    self.device_states.get_mut(&mac)
+                                {
+                                    state.allow_off_mode = is_enabled;
+                                }
+                            }
+                            _ => {
+                                debug!("Unhandled Control Command Status: {:?}", status);
+                            }
+                        },
+                        AACPEvent::BatteryInfo(battery_info) => {
+                            if let Some(DeviceState::AirPods(state)) =
+                                self.device_states.get_mut(&mac)
+                            {
+                                state.battery = battery_info;
+                                debug!("Updated battery info for {}: {:?}", mac, state.battery);
+                            }
                         }
-                        Task::batch(vec![wait_task])
+                        _ => {}
                     }
+                    Task::batch(vec![wait_task])
                 }
-            }
+            },
         }
     }
     fn receive_nearby(&mut self, mut device: NearbyAirPods) {
@@ -1019,16 +1280,108 @@ impl App {
         });
         nearby
     }
-    fn nearby_view(&self) -> Element<'_, Message> {
-        let mut body = column![text("Add headphones").size(20)].spacing(12);
-        if let Some(error) = &self.discovery_error {
-            body = body.push(card(muted(error)));
+    fn setup_view(&self) -> Element<'_, Message> {
+        let mut body = column![].spacing(14);
+        let cancel = link("Cancel", Message::SelectTab(Tab::Devices));
+        let (title, status) = match self.setup {
+            Setup::Prepare => ("Prepare your AirPods", "Step 1 of 3  ·  Pairing mode"),
+            Setup::Search => ("Nearby headphones", "Step 2 of 3  ·  Choose your AirPods"),
+            Setup::Pairing => ("Connecting…", "Confirm the Bluetooth request if prompted."),
+            Setup::Done => ("Connected", "Step 3 of 3  ·  Ready to listen"),
+            Setup::Failed => ("Connection failed", "Check your headphones and try again."),
+            _ => return muted("Checking saved headphones…").into(),
+        };
+        if matches!(self.setup, Setup::Prepare | Setup::Search)
+            && let Some(error) = &self.discovery_error
+        {
+            return body
+                .push(showcase(
+                    "Bluetooth unavailable".into(),
+                    "Waiting for Bluetooth",
+                    false,
+                    None,
+                ))
+                .push(card(muted(error)))
+                .push(cancel)
+                .into();
         }
         let nearby = self.visible_nearby();
+        let timed_out = self.search_start.elapsed().as_secs() >= 20;
+        let pulse = self.setup == Setup::Pairing
+            || (self.setup == Setup::Search
+                && nearby.is_empty()
+                && !timed_out
+                && self.discovery_error.is_none());
+        body = body.push(showcase(
+            title.into(),
+            status,
+            false,
+            match self.setup {
+                Setup::Prepare => Some(Illustration::Case(self.phase / 40.)),
+                Setup::Done => Some(Illustration::Success),
+                _ if pulse => Some(Illustration::Search(self.phase / 40.)),
+                _ => None,
+            },
+        ));
+        match self.setup {
+            Setup::Prepare => {
+                let steps = column![
+                    text("Turn on Bluetooth").size(17),
+                    muted("Keep your headphones close to this computer."),
+                    text("Enable pairing mode").size(17),
+                    muted("Open the case and use the pairing control for your model until the light flashes white."),
+                    muted("For AirPods Max, hold the noise control button.")
+                ].spacing(9);
+                return body
+                    .push(card(steps))
+                    .push(action("Start search", Some(Message::Search), true))
+                    .push(cancel)
+                    .into();
+            }
+            Setup::Pairing => {
+                return body
+                    .push(muted("You can leave this screen while Bluetooth connects."))
+                    .into();
+            }
+            Setup::Done => {
+                if let Some((_, address)) = &self.setup_target
+                    && let Some(device) = self.devices.get(address)
+                {
+                    let open = Message::SelectDevice(address.clone());
+                    return body
+                        .push(text(&device.name).size(20))
+                        .push(action("Open overview", Some(open), true))
+                        .into();
+                }
+                return body
+                    .push(muted("Waiting for the system to refresh saved headphones…"))
+                    .push(link("See devices", Message::SelectTab(Tab::Devices)))
+                    .into();
+            }
+            Setup::Failed => {
+                if let Some((id, _)) = &self.setup_target
+                    && let Some(error) = self.errors.get(id)
+                {
+                    body = body.push(card(muted(error)));
+                }
+                return body
+                    .push(action("Try again", Some(Message::StartSetup), true))
+                    .push(cancel)
+                    .into();
+            }
+            _ => {}
+        }
         if nearby.is_empty() {
-            body = body.push(muted(
-                "Open the case and enable pairing mode. Nearby AirPods will appear here.",
-            ));
+            if timed_out {
+                body = body
+                    .push(text("No headphones found"))
+                    .push(muted(
+                        "Check that the indicator flashes white and move the headphones closer.",
+                    ))
+                    .push(action("Search again", Some(Message::Search), true));
+            } else {
+                body = body.push(muted("Searching for nearby AirPods…"));
+            }
         }
         for device in nearby {
             let busy = self.connecting.contains(&device.id);
@@ -1062,9 +1415,59 @@ impl App {
             }
             body = body.push(card(entry));
         }
-        body.into()
+        body.push(cancel).into()
     }
-    fn view(&self, _: window::Id) -> Element<'_, Message> {
+
+    fn panel_view(&self) -> Element<'_, Message> {
+        let mut body = column![].spacing(10);
+        let current = self
+            .selected_device
+            .as_ref()
+            .filter(|id| self.bluetooth_state.connected_devices.contains(id))
+            .or_else(|| self.bluetooth_state.connected_devices.first());
+        if let Some(id) = current {
+            let name = self
+                .devices
+                .get(id)
+                .map(|d| d.name.as_str())
+                .unwrap_or("AirPods");
+            body = body.push(
+                row![
+                    text(name).size(16).width(Length::Fill),
+                    link("Open  ›", Message::OpenMain),
+                    link("×", Message::NavigateBack)
+                ]
+                .align_y(Center),
+            );
+            if let Some(DeviceState::AirPods(state)) = self.device_states.get(id) {
+                body = body
+                    .push(super::airpods::battery_view(&state.battery))
+                    .push(super::airpods::controls(
+                        id,
+                        state,
+                        self.pending.contains_key(id),
+                    ));
+            } else {
+                body = body.push(muted("Reading device information…"));
+            }
+            if let Some(error) = self.errors.get(id) {
+                body = body.push(muted(error));
+            }
+        } else {
+            body = body
+                .push(showcase("AirPods".into(), "Not connected", false, None))
+                .push(action("Open AirPods Driver", Some(Message::OpenMain), true))
+                .push(link("Close", Message::NavigateBack));
+        }
+        scrollable(body.padding(14).width(Length::Fill))
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view(&self, id: window::Id) -> Element<'_, Message> {
+        if self.panel == Some(id) {
+            return self.panel_view();
+        }
         if let Some(mac) = self
             .forget_confirm
             .as_ref()
@@ -1073,8 +1476,8 @@ impl App {
             let name = &self.devices[mac].name;
             let busy = self.forgetting.contains(mac);
             return container(scrollable(column![
-                text("Forget this device?").size(26),
-                text(name).size(20),
+                showcase(name.clone(),"Remove Bluetooth pairing",name.to_lowercase().contains("airpods max"),None),
+                text("Forget this device?").size(24),
                 muted("Bluetooth pairing with this computer will be removed. Pair the headphones again to reconnect."),
                 row![action("Cancel", (!busy).then_some(Message::CancelForget), false),
                     action(if busy { "Forgetting…" } else { "Forget device" }, (!busy).then(|| Message::ConfirmForget(mac.clone())), false)].spacing(8)
@@ -1082,41 +1485,34 @@ impl App {
                 .width(Length::Fill).height(Length::Fill).into();
         }
         let devices = &self.devices;
-        let mut choices: Vec<_> = devices
-            .iter()
-            .map(|(id, d)| DeviceChoice {
-                id: id.clone(),
-                label: format!(
-                    "{}{}",
-                    d.name,
-                    if self.bluetooth_state.connected_devices.contains(id) {
-                        " · Connected"
-                    } else {
-                        ""
-                    }
+        let header = card(
+            row![
+                action(
+                    "Overview",
+                    Some(Message::SelectTab(Tab::Device)),
+                    matches!(
+                        self.selected_tab,
+                        Tab::Device | Tab::DeviceSettings | Tab::Rename | Tab::About
+                    )
                 ),
-            })
-            .collect();
-        choices.sort_by(|a, b| {
-            a.label
-                .to_lowercase()
-                .cmp(&b.label.to_lowercase())
-                .then(a.id.cmp(&b.id))
-        });
-        let home = self.selected_tab == Tab::Device;
-        let header = row![
-            if home {
-                link("Change headphones", Message::SelectTab(Tab::Devices))
-            } else {
-                link("‹ Back", Message::SelectTab(Tab::Device))
-            },
-            Space::new().width(Length::Fill),
-            link("Settings", Message::SelectTab(Tab::Settings))
-        ]
-        .spacing(12)
-        .align_y(Center);
-        let mut body = column![header].spacing(16);
-        if self.selected_tab != Tab::Settings && (self.update_available.is_some() || self.update_installed) {
+                action(
+                    "Devices",
+                    Some(Message::SelectTab(Tab::Devices)),
+                    self.selected_tab == Tab::Devices
+                ),
+                action(
+                    "Settings",
+                    Some(Message::SelectTab(Tab::Settings)),
+                    self.selected_tab == Tab::Settings
+                )
+            ]
+            .spacing(3),
+        )
+        .padding(4);
+        let mut body = column![].spacing(12);
+        if self.selected_tab != Tab::Settings
+            && (self.update_available.is_some() || self.update_installed)
+        {
             body = body.push(self.update_card());
         }
         if let Some(error) = &self.pairing_error {
@@ -1130,43 +1526,142 @@ impl App {
             ));
         }
         match self.selected_tab {
+            Tab::Device if self.setup == Setup::Waiting && self.devices.is_empty() => {
+                body = body.push(showcase(
+                    "AirPods".into(),
+                    "Checking saved headphones…",
+                    false,
+                    None,
+                ))
+            }
+            Tab::Devices if self.setup != Setup::Idle => body = body.push(self.setup_view()),
             Tab::Devices => {
-                body = body.push(text("Headphones").size(28))
-                    .push(muted("Choose headphones to view their battery and settings."))
-                    .push(text("Saved headphones").size(20));
+                body = body.push(text("My devices").size(24));
+                let mut choices: Vec<_> = devices.keys().collect();
+                choices.sort_by_key(|id| (devices[*id].name.to_lowercase(), *id));
+                if let Some(device) = self
+                    .selected_device
+                    .as_ref()
+                    .filter(|id| self.bluetooth_state.connected_devices.contains(id))
+                    .and_then(|id| devices.get(id))
+                {
+                    let name = &device.name;
+                    body = body.push(showcase(
+                        name.clone(),
+                        "Connected",
+                        name.to_lowercase().contains("airpods max"),
+                        None,
+                    ));
+                }
                 if choices.is_empty() {
-                    body = body.push(muted("No saved headphones yet."));
+                    body = body.push(showcase(
+                        "No saved headphones".into(),
+                        "Add AirPods to get started",
+                        false,
+                        None,
+                    ));
                 }
-                for choice in choices {
-                    let current = self.selected_device.as_ref() == Some(&choice.id);
-                    body = body.push(card(column![
-                        text(choice.label.clone()).size(18),
-                        muted(choice.id.clone()),
-                        action(if current { "Selected · Open" } else { "Select headphones" },
-                            Some(Message::SelectDevice(choice)), current)
-                    ].spacing(8)));
+                for id in choices {
+                    let connected = self.bluetooth_state.connected_devices.contains(id);
+                    let busy = self.connecting.contains(id);
+                    let mut entry = column![
+                        text(&devices[id].name).size(17),
+                        muted(if connected {
+                            "Connected"
+                        } else {
+                            "Not connected"
+                        })
+                    ]
+                    .spacing(5);
+                    if let Some(error) = self.errors.get(id) {
+                        entry = entry.push(muted(error));
+                    }
+                    let open = Message::SelectDevice(id.clone());
+                    if connected {
+                        entry = entry.push(action("Open overview", Some(open), true));
+                    } else {
+                        entry = entry.push(
+                            row![
+                                action("Details", Some(open), false),
+                                action(
+                                    if busy { "Connecting…" } else { "Connect" },
+                                    (!busy).then(|| Message::ConnectNearby(id.clone())),
+                                    true
+                                )
+                            ]
+                            .spacing(8),
+                        );
+                    }
+                    body = body.push(card(entry));
                 }
-                body = body.push(self.nearby_view());
+                body = body.push(action("+  Add device", Some(Message::StartSetup), true));
             }
             Tab::Settings => {
-                body = body.push(text("Preferences").size(28)).push(muted("Make yourself at home."))
+                body = body.push(text("App settings").size(24))
                     .push(text("Appearance").size(15))
                     .push(row![action("Light", Some(Message::ThemeSelected(MyTheme::Light)), self.selected_theme == MyTheme::Light), action("Dark", Some(Message::ThemeSelected(MyTheme::Dark)), self.selected_theme == MyTheme::Dark)].spacing(8))
                     .push(setting("Start at login", "Launch minimized to the system tray when you sign in.", self.autostart_enabled, !self.autostart_busy, Message::AutostartChanged))
                     .push(setting("Battery text in tray", "Show a percentage instead of the AirPods icon.", self.tray_text_mode, true, Message::TrayTextModeChanged))
                     .push(setting("Stem track controls", "Double press to skip; triple press to go back. Turn off if your desktop already handles these gestures.", self.stem_control, true, Message::StemControlChanged));
-                if let Some(error) = &self.autostart_error { body = body.push(muted(error)); }
-                body = body.push(text("Updates").size(20))
-                    .push(muted(format!("Installed version: {}", env!("CARGO_PKG_VERSION"))))
-                    .push(setting("Check automatically", "Check for new releases once a day.", self.update_preferences.automatic, true, Message::AutomaticUpdates))
-                    .push(setting("Preview releases", "Include alpha, beta and release candidate versions.", self.update_preferences.preview, !self.update_busy, Message::PreviewUpdates))
+                if let Some(error) = &self.autostart_error {
+                    body = body.push(muted(error));
+                }
+                body = body
+                    .push(text("Updates").size(20))
+                    .push(muted(format!(
+                        "Installed version: {}",
+                        env!("CARGO_PKG_VERSION")
+                    )))
+                    .push(setting(
+                        "Check automatically",
+                        "Check for new releases once a day.",
+                        self.update_preferences.automatic,
+                        true,
+                        Message::AutomaticUpdates,
+                    ))
+                    .push(setting(
+                        "Preview releases",
+                        "Include alpha, beta and release candidate versions.",
+                        self.update_preferences.preview,
+                        !self.update_busy,
+                        Message::PreviewUpdates,
+                    ))
                     .push(text(&self.update_status).size(13))
-                    .push(row![action("Check for updates", (!self.update_busy && !self.update_installed && self.update_prepared.is_none()).then_some(Message::CheckUpdates), false),
-                        action(if self.update_prepared.is_some() { "Install" } else { "Update" },
-                            (!self.update_busy && self.update_available.is_some() && !self.update_installed)
-                                .then(|| if self.update_prepared.is_some() { Message::InstallUpdate } else { Message::DownloadUpdate }), true)].spacing(8));
+                    .push(
+                        row![
+                            action(
+                                "Check for updates",
+                                (!self.update_busy
+                                    && !self.update_installed
+                                    && self.update_prepared.is_none())
+                                .then_some(Message::CheckUpdates),
+                                false
+                            ),
+                            action(
+                                if self.update_prepared.is_some() {
+                                    "Install"
+                                } else {
+                                    "Update"
+                                },
+                                (!self.update_busy
+                                    && self.update_available.is_some()
+                                    && !self.update_installed)
+                                    .then(|| if self.update_prepared.is_some() {
+                                        Message::InstallUpdate
+                                    } else {
+                                        Message::DownloadUpdate
+                                    }),
+                                true
+                            )
+                        ]
+                        .spacing(8),
+                    );
                 if self.update_installed {
-                    body = body.push(action("Restart", (!self.update_busy).then_some(Message::RestartAfterUpdate), true));
+                    body = body.push(action(
+                        "Restart",
+                        (!self.update_busy).then_some(Message::RestartAfterUpdate),
+                        true,
+                    ));
                 }
             }
             _ => {
@@ -1187,68 +1682,107 @@ impl App {
                                 .color(iced::Color::from_rgb8(195, 65, 55)),
                         ));
                     }
-                    if self.selected_tab == Tab::DeviceSettings {
-                        body = body.push(text("Device settings").size(26));
-                        if let Some(state) = self.device_states.get(id).filter(|_| connected) {
-                            let DeviceState::AirPods(state) = state;
+                    if self.selected_tab == Tab::About {
+                        body = body
+                            .push(link(
+                                "‹ Device settings",
+                                Message::SelectTab(Tab::DeviceSettings),
+                            ))
+                            .push(text("About this device").size(23))
+                            .push(device_information(devices.get(id), id));
+                    } else if self.selected_tab == Tab::Rename {
+                        body = body
+                            .push(link("‹ Device settings", Message::CancelRename))
+                            .push(text("Rename headphones").size(23));
+                        if let Some(DeviceState::AirPods(state)) =
+                            self.device_states.get(id).filter(|_| connected)
+                        {
+                            let valid = !busy
+                                && !self.rename.trim().is_empty()
+                                && self.rename.trim() != state.device_name;
+                            let save = valid.then(|| {
+                                Message::Run(id.clone(), Command::Rename(self.rename.trim().into()))
+                            });
                             let mut input = text_input("Device name", &self.rename)
                                 .padding(12)
                                 .style(input_style);
                             if !busy {
                                 input = input.on_input(Message::RenameEdited);
-                                if !self.rename.trim().is_empty() {
-                                    input = input.on_submit(Message::Run(
-                                        id.clone(),
-                                        Command::Rename(self.rename.trim().into()),
-                                    ));
-                                }
                             }
-                            body = body.push(card(column![text("Name").size(14), input, row![action("Cancel", (!busy).then_some(Message::CancelRename), false), action("Save", (!busy && !self.rename.trim().is_empty() && self.rename.trim() != state.device_name).then(|| Message::Run(id.clone(), Command::Rename(self.rename.trim().into()))), true)].spacing(8)].spacing(12)))
+                            if let Some(message) = save.clone() {
+                                input = input.on_submit(message);
+                            }
+                            body = body.push(card(
+                                column![
+                                    input,
+                                    row![
+                                        action(
+                                            "Cancel",
+                                            (!busy).then_some(Message::CancelRename),
+                                            false
+                                        ),
+                                        action("Save", save, true)
+                                    ]
+                                    .spacing(8)
+                                ]
+                                .spacing(12),
+                            ));
+                        } else {
+                            body = body.push(muted("Connect your headphones to rename them."));
+                        }
+                    } else if self.selected_tab == Tab::DeviceSettings {
+                        body = body
+                            .push(link("‹ Overview", Message::SelectTab(Tab::Device)))
+                            .push(text(name).size(23));
+                        if let Some(state) = self.device_states.get(id).filter(|_| connected) {
+                            let DeviceState::AirPods(state) = state;
+                            body=body.push(action("Rename headphones  ›",Some(Message::SelectTab(Tab::Rename)),false))
                                 .push(setting("Personalized Volume", "Adjust volume to your surroundings.", state.personalized_volume_enabled, !busy, |v| Message::Run(id.clone(), Command::Volume(v))))
                                 .push(setting("Off listening mode", "Allow turning noise control off. Loud sounds are not reduced in this mode.", state.allow_off_mode, !busy, |v| Message::Run(id.clone(), Command::AllowOff(v))));
                         } else {
                             body = body
                                 .push(card(muted("Connect this device to change its settings.")));
                         }
-                        body = body.push(card(column![
-                            text("Forget this device").size(18),
-                            muted("Remove pairing from this computer and Airpods Driver. Pair again to reconnect."),
-                            action("Forget device…", (!self.forgetting.contains(id)).then(|| Message::RequestForget(id.clone())), false)
-                        ].spacing(12)));
-                        body = body.push(action(
-                            if self.about_open {
-                                "About this device  −"
-                            } else {
-                                "About this device  +"
-                            },
-                            Some(Message::ToggleAbout),
-                            false,
-                        ));
-                        if self.about_open {
-                            body = body.push(device_information(devices.get(id), id));
-                        }
+                        body=body.push(action("About this device  ›",Some(Message::SelectTab(Tab::About)),false))
+                            .push(card(column![
+                                text("Forget this device").size(17),
+                                muted("Remove the Bluetooth pairing from this computer. Pair again to reconnect."),
+                                link("Forget device…",Message::RequestForget(id.clone()))
+                            ].spacing(8)));
                     } else {
-                        body = body
-                            .push(
-                                container(super::design::headphones())
-                                    .width(Length::Fill)
-                                    .center_x(Length::Fill),
-                            )
-                            .push(
-                                column![
-                                    text(name).size(24),
-                                    muted(if connected {
-                                        "Connected · Ready to listen"
-                                    } else {
-                                        "Not connected"
-                                    })
-                                ]
-                                .spacing(6)
-                                .align_x(Center)
-                                .width(Length::Fill),
-                            );
+                        let max = name.to_lowercase().contains("airpods max")
+                            || self.device_states.get(id).is_some_and(|DeviceState::AirPods(s)| {
+                                s.battery.iter().any(|b| b.component == crate::bluetooth::aacp::BatteryComponent::Headphone)
+                            });
+                        body = body.push(showcase(
+                            name,
+                            if connected {
+                                "Connected"
+                            } else {
+                                "Not connected"
+                            },
+                            max,
+                            None,
+                        ));
                         if !connected {
-                            body = body.push(card(column![text("A little quiet here").size(18), muted("Connect your headphones in Bluetooth settings. Your controls will appear here.")].spacing(8)));
+                            let connecting = self.connecting.contains(id);
+                            body = body
+                                .push(muted(
+                                    "Keep your headphones nearby and make sure Bluetooth is on.",
+                                ))
+                                .push(action(
+                                    if connecting {
+                                        "Connecting…"
+                                    } else {
+                                        "Connect"
+                                    },
+                                    (!connecting).then(|| Message::ConnectNearby(id.clone())),
+                                    true,
+                                ))
+                                .push(link(
+                                    "Choose other headphones",
+                                    Message::SelectTab(Tab::Devices),
+                                ));
                         } else if let Some(state) = self.device_states.get(id) {
                             match state {
                                 DeviceState::AirPods(state) => {
@@ -1257,50 +1791,67 @@ impl App {
                                         .push(super::airpods::controls(id, state, busy));
                                 }
                             }
-                            body = body.push(action(
-                                "Device Settings  ›",
-                                Some(Message::SelectTab(Tab::DeviceSettings)),
-                                false,
-                            ));
                         } else {
                             body = body.push(card(muted("Reading device information…")));
                         }
-                    }
-                    if self.selected_tab == Tab::Device
-                        && (!connected || !self.device_states.contains_key(id))
-                    {
-                        body = body.push(action(
+                        body = body.push(link(
                             "Device Settings  ›",
-                            Some(Message::SelectTab(Tab::DeviceSettings)),
-                            false,
+                            Message::SelectTab(Tab::DeviceSettings),
                         ));
                     }
                     if busy {
                         body = body.push(muted("Applying change…"));
                     }
                 } else {
-                    body = body.push(card(column![
-                        text("Add your headphones").size(24),
-                        muted("Pair AirPods to see their battery and listening controls."),
-                        action("Add headphones", Some(Message::SelectTab(Tab::Devices)), true)
-                    ].spacing(12)));
+                    body = body.push(card(
+                        column![
+                            text("Add your headphones").size(24),
+                            muted("Pair AirPods to see their battery and listening controls."),
+                            action("Add headphones", Some(Message::StartSetup), true)
+                        ]
+                        .spacing(12),
+                    ));
                 }
             }
         }
-        container(scrollable(body.padding(24).width(Length::Fill)).id("main-scroll").height(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        container(
+            column![
+                header,
+                scrollable(
+                    body.padding(iced::Padding::default().right(10).left(3))
+                        .width(Length::Fill)
+                )
+                .id("main-scroll")
+                .height(Length::Fill)
+            ]
+            .spacing(12),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
     fn theme(&self, _: window::Id) -> Theme {
         self.selected_theme.into()
     }
     fn update_card(&self) -> Element<'_, Message> {
         let Some(update) = &self.update_available else {
-            return card(column![text("Update installed").size(18), muted(&self.update_status),
-                action("Restart", (!self.update_busy).then_some(Message::RestartAfterUpdate), true)].spacing(10)).into();
+            return card(
+                column![
+                    text("Update installed").size(18),
+                    muted(&self.update_status),
+                    action(
+                        "Restart",
+                        (!self.update_busy).then_some(Message::RestartAfterUpdate),
+                        true
+                    )
+                ]
+                .spacing(10),
+            )
+            .into();
         };
-        let mut content = column![text(format!("Update available · {}", update.version)).size(18)].spacing(14);
+        let mut content =
+            column![text(format!("Update available · {}", update.version)).size(18)].spacing(14);
         if self.update_status != format!("Update available: {}", update.version) {
             content = content.push(muted(&self.update_status));
         }
@@ -1309,27 +1860,67 @@ impl App {
         } else {
             let theme: Theme = self.selected_theme.into();
             let settings = markdown::Settings {
-                h1_size: 20.into(), h2_size: 17.into(), h3_size: 15.into(),
-                h4_size: 14.into(), spacing: 8.into(),
+                h1_size: 20.into(),
+                h2_size: 17.into(),
+                h3_size: 15.into(),
+                h4_size: 14.into(),
+                spacing: 8.into(),
                 ..markdown::Settings::with_text_size(13, &theme)
             };
             let notes = markdown::view(&self.update_notes, settings).map(Message::OpenReleaseLink);
-            content = content.push(container(scrollable(container(notes).padding([0, 6]))
-                .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new()
-                    .width(4).scroller_width(4).margin(2))))
-                .max_height(220));
+            content = content.push(
+                container(
+                    scrollable(container(notes).padding([0, 6])).direction(
+                        scrollable::Direction::Vertical(
+                            scrollable::Scrollbar::new()
+                                .width(4)
+                                .scroller_width(4)
+                                .margin(2),
+                        ),
+                    ),
+                )
+                .max_height(220),
+            );
         }
-        let update_button = iced::widget::button(text("Update").size(13).width(Length::Fill).center())
-            .width(Length::Fill).padding([14, 8]).on_press(Message::OpenUpdates)
-            .style(|theme, status| iced::widget::button::Style {
-                border: iced::Border { radius: 12.into(), ..Default::default() },
-                ..iced::widget::button::primary(theme, status)
-            });
-        content = content.push(super::focus::control(update_button, Some(Message::OpenUpdates)));
+        let update_button =
+            iced::widget::button(text("Update").size(13).width(Length::Fill).center())
+                .width(Length::Fill)
+                .padding([14, 8])
+                .on_press(Message::OpenUpdates)
+                .style(|theme, status| iced::widget::button::Style {
+                    border: iced::Border {
+                        radius: 12.into(),
+                        ..Default::default()
+                    },
+                    ..iced::widget::button::primary(theme, status)
+                });
+        content = content.push(super::focus::control(
+            update_button,
+            Some(Message::OpenUpdates),
+        ));
         card(content).into()
     }
     fn subscription(&self) -> Subscription<Message> {
+        let animate = if self.window.is_some()
+            && self.selected_tab == Tab::Devices
+            && (self.setup == Setup::Pairing
+                || (self.setup == Setup::Prepare && self.discovery_error.is_none())
+                || (self.setup == Setup::Search
+                    && self.visible_nearby().is_empty()
+                    && self.discovery_error.is_none()
+                    && self.search_start.elapsed().as_secs() < 20))
+        {
+            iced::time::every(std::time::Duration::from_millis(40)).map(|_| Message::Frame)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
+            animate,
+            window::events().filter_map(|(id, event)| match event {
+                window::Event::Focused => Some(Message::PanelFocus(id, true)),
+                window::Event::Unfocused => Some(Message::PanelFocus(id, false)),
+                _ => None,
+            }),
             iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::UpdateTick),
             window::close_events().map(Message::WindowClosed),
             iced::keyboard::listen().filter_map(|event| match event {
@@ -1488,7 +2079,12 @@ mod tests {
         assert!(app.update_status.contains("test failure"));
         assert!(app.update(Message::RestartAfterUpdate).units() > 0);
 
-        assert_eq!(failed.update(Message::UpdateInstalled(Err("cancelled".into()))).units(), 0);
+        assert_eq!(
+            failed
+                .update(Message::UpdateInstalled(Err("cancelled".into())))
+                .units(),
+            0
+        );
         assert!(!failed.update_installed);
         assert_eq!(failed.update(Message::RestartAfterUpdate).units(), 0);
     }
@@ -1499,7 +2095,11 @@ mod tests {
         *app.update_progress.lock().unwrap() = "Downloading: 100%".into();
         let prepared = updates::Prepared::fixture(updates::Package::Unsupported, b"download");
         let task = app.update(Message::UpdateDownloaded(Ok(prepared)));
-        assert_eq!(task.units(), 0, "Download completion must not start an installer");
+        assert_eq!(
+            task.units(),
+            0,
+            "Download completion must not start an installer"
+        );
         assert!(!app.update_busy);
         assert!(!app.update_installed);
         assert!(app.update_prepared.is_some());
@@ -1545,6 +2145,95 @@ mod tests {
             type_: DeviceType::AirPods,
             information: None,
         }
+    }
+    #[test]
+    fn first_snapshot_decides_landing_screen_only_once() {
+        for count in 0..=2 {
+            let mut app = app();
+            app.bluetooth_state.connected_devices.clear();
+            let devices = (0..count)
+                .map(|i| (i.to_string(), saved("AirPods")))
+                .collect();
+            let _ = app.apply_devices(devices);
+            app.finish_startup();
+            assert_eq!(
+                app.selected_tab,
+                if count == 1 {
+                    Tab::Device
+                } else {
+                    Tab::Devices
+                }
+            );
+            assert_eq!(
+                app.setup,
+                if count == 0 {
+                    Setup::Prepare
+                } else {
+                    Setup::Idle
+                }
+            );
+            let _ = app.update(Message::SelectTab(Tab::Settings));
+            app.finish_startup();
+            assert_eq!(app.selected_tab, Tab::Settings);
+        }
+    }
+    #[test]
+    fn cancelled_setup_stays_on_devices_after_refresh() {
+        let mut app = app();
+        let _ = app.update(Message::StartSetup);
+        let _ = app.update(Message::Search);
+        assert_eq!(app.setup, Setup::Search);
+        let _ = app.update(Message::NavigateBack);
+        let _ = app.apply_devices(HashMap::new());
+        app.finish_startup();
+        assert_eq!(app.setup, Setup::Idle);
+        assert_eq!(app.selected_tab, Tab::Devices);
+    }
+    #[test]
+    fn wizard_waits_for_its_own_connection_result() {
+        let mut app = app();
+        app.setup = Setup::Pairing;
+        app.setup_target = Some(("nearby".into(), "address".into()));
+        app.connecting.extend(["nearby".into(), "other".into()]);
+        let _ = app.update(Message::ConnectFinished("other".into(), Ok(())));
+        assert_eq!(app.setup, Setup::Pairing);
+        let _ = app.update(Message::ConnectFinished(
+            "nearby".into(),
+            Err("Timeout".into()),
+        ));
+        assert_eq!(app.setup, Setup::Failed);
+        let _ = app.update(Message::Search);
+        assert!(app.setup_target.is_none());
+    }
+    #[test]
+    fn disconnect_with_multiple_pairs_opens_device_list() {
+        let mut app = app();
+        app.devices = HashMap::from([
+            ("pods".into(), saved("Pro")),
+            ("other".into(), saved("Max")),
+        ]);
+        let _ = app.update(Message::BluetoothMessage(
+            BluetoothUIMessage::DeviceDisconnected("pods".into()),
+        ));
+        assert_eq!(app.selected_tab, Tab::Devices);
+    }
+    #[test]
+    fn panel_close_does_not_hide_main_window() {
+        let mut app = app();
+        let main = window::Id::unique();
+        app.window = Some(main);
+        let _ = app.toggle_panel();
+        let panel = app.panel.unwrap();
+        let _ = app.update(Message::PanelFocus(panel, false));
+        assert_eq!(app.panel, Some(panel));
+        let _ = app.update(Message::PanelFocus(panel, true));
+        let _ = app.update(Message::PanelFocus(main, false));
+        assert_eq!(app.panel, Some(panel));
+        let _ = app.update(Message::PanelFocus(panel, false));
+        assert!(app.panel.is_none());
+        let _ = app.update(Message::WindowClosed(panel));
+        assert!(app.panel.is_none());
+        assert_eq!(app.window, Some(main));
     }
     #[test]
     fn removed_device_clears_ui_state_and_selects_remaining_device() {

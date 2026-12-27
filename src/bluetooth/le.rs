@@ -245,7 +245,7 @@ pub async fn start_le_monitor(
             {
                 auto_attempts.insert(mac.clone(), now);
                 crate::utils::device_store::spawn(mac.clone(), async move {
-                    if let Err(error) = connect_airpods_impl(&mac, false).await {
+                    if let Err(error) = connect_airpods(&mac, false).await {
                         warn!("Auto-connect failed: {error}");
                     }
                 });
@@ -256,10 +256,7 @@ pub async fn start_le_monitor(
 }
 
 /// Called only for an explicit audio target, or a saved address resolved with its IRK.
-pub async fn connect_airpods(address: &str) -> Result<(), String> {
-    connect_airpods_impl(address, true).await
-}
-async fn connect_airpods_impl(address: &str, allow_pairing: bool) -> Result<(), String> {
+pub async fn connect_airpods(address: &str, allow_pairing: bool) -> Result<(), String> {
     let address: Address = address
         .parse()
         .map_err(|_| "Invalid Bluetooth address".to_owned())?;

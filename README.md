@@ -2,7 +2,7 @@
 
 Check your AirPods battery, switch listening modes, and control your headphones from your Linux desktop.
 
-![Airpods Driver in the light theme](docs/screenshots/device-light.png)
+<img src="docs/screenshots/device-light.png" width="370" alt="Overview in the light theme"> <img src="docs/screenshots/device-dark.png" width="370" alt="Overview in the dark theme">
 
 ## Features
 
@@ -37,14 +37,16 @@ Flatpak may download its runtime from Flathub. You can also launch it with `flat
 
 ## Connect your AirPods
 
-Turn on Bluetooth and open Airpods Driver. AirPods already paired with your computer appear under **Saved headphones**.
+Turn on Bluetooth and open Airpods Driver. Previously paired AirPods appear in **Devices**. When one pair is saved, **Overview** offers a direct reconnect button. With several disconnected pairs, choose one in **Devices**.
 
 To pair for the first time:
 
-1. Select **Change headphones → Add headphones**.
+1. The setup wizard opens automatically if there are no saved headphones. To add another pair, select **Devices → Add device**.
 2. Open the case near your computer and put your AirPods into pairing mode until the indicator flashes white. The pairing method depends on your model.
-3. Select **Pair** next to your AirPods, or **Connect** if they are already paired.
-4. Select them under **Saved headphones** to open their controls.
+3. Select **Start search**, then **Pair** next to your AirPods, or **Connect** if they are already paired.
+4. Select **Open overview** to see the battery levels and listening controls.
+
+<img src="docs/screenshots/pairing.png" width="370" alt="Pairing wizard with preparation steps"> <img src="docs/screenshots/devices.png" width="370" alt="Saved headphones in Devices">
 
 You can also pair and connect through your computer's Bluetooth settings. Select your AirPods as the sound output in your computer's sound settings.
 
@@ -58,9 +60,11 @@ You can also pair and connect through your computer's Bluetooth settings. Select
 
 **Device settings.** Open **Device Settings** to allow the **Off** listening mode, rename supported headphones, or view device information.
 
-**System tray.** Use the tray menu to check battery levels, change listening modes, open the window, or quit the app. Tray availability depends on your desktop.
+**System tray.** Click the tray icon for a compact panel with battery levels and listening controls. Select **Open** for the full window. Right-click for the system menu and Quit. Some Linux desktops only expose the system menu or require a tray extension.
 
-**Switch or forget headphones.** Choose another device through **Change headphones**. To remove one, select **Device Settings → Forget device…** and confirm. This also removes its Bluetooth pairing; you will need to pair it again to use it.
+<img src="docs/screenshots/panel.png" width="364" alt="Compact tray panel with charge levels and listening modes">
+
+**Switch or forget headphones.** Choose another device through **Devices**. To remove one, select **Device Settings → Forget device…** and confirm. This also removes its Bluetooth pairing; you will need to pair it again to use it.
 
 **Keyboard navigation.** Use **Tab / Shift+Tab** to move between controls, **Enter / Space** to activate one, and **Escape** to return to the main screen.
 
@@ -75,7 +79,7 @@ Open **Settings** to adjust:
 
 For AppImage, keep the file in a permanent location. If you move it, turn **Start at login** off and on again.
 
-![Airpods Driver in the dark theme](docs/screenshots/device-dark.png)
+<img src="docs/screenshots/settings.png" width="370" alt="Appearance, startup, tray and update settings">
 
 ## Updates
 

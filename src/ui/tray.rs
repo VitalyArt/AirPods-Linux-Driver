@@ -25,6 +25,11 @@ pub struct MyTray {
 }
 
 impl ksni::Tray for MyTray {
+    fn activate(&mut self, _x: i32, _y: i32) {
+        if let Some(tx) = &self.ui_tx {
+            let _ = tx.send(BluetoothUIMessage::TogglePanel);
+        }
+    }
     fn id(&self) -> String {
         env!("CARGO_PKG_NAME").into()
     }
@@ -770,6 +775,13 @@ fn render_menu_icon(kind: MenuIcon, size: u32) -> RgbaImage {
 mod menu_tests {
     use super::*;
     use ksni::{MenuItem, Tray};
+    #[test]
+    fn primary_activation_requests_the_compact_panel() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tray = MyTray { ui_tx: Some(tx), ..Default::default() };
+        tray.activate(0, 0);
+        assert!(matches!(rx.try_recv(), Ok(BluetoothUIMessage::TogglePanel)));
+    }
     fn group(tray: &MyTray) -> ksni::menu::RadioGroup<MyTray> {
         tray.menu()
             .into_iter()

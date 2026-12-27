@@ -19,16 +19,18 @@ pub fn muted<'a>(label: impl Into<String>) -> iced::widget::Text<'a> {
 }
 pub fn card<'a>(content: impl Into<Element<'a, Message>>) -> iced::widget::Container<'a, Message> {
     container(content)
-        .padding(16)
+        .padding(13)
         .width(Length::Fill)
         .style(|theme: &Theme| container::Style {
             background: Some(Background::Color(if theme.palette().background.r < 0.2 {
-                Color::from_rgb8(35, 37, 42)
+                Color::from_rgb8(41, 42, 46)
             } else {
                 Color::WHITE
             })),
             border: Border {
-                radius: 16.into(),
+                radius: 13.into(),
+                width: 1.,
+                color: theme.palette().text.scale_alpha(0.07),
                 ..Default::default()
             },
             ..Default::default()
@@ -39,10 +41,10 @@ pub fn action<'a>(
     message: Option<Message>,
     selected: bool,
 ) -> Element<'a, Message> {
-    let content = button(text(label.into()).size(13).center())
+    let content = button(text(label.into()).size(13).width(Length::Fill).center())
         .on_press_maybe(message.clone())
         .width(Length::Fill)
-        .padding([14, 8])
+        .padding([11, 6])
         .style(move |theme: &Theme, status| {
             let palette = theme.palette();
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -67,7 +69,7 @@ pub fn action<'a>(
                     palette.text
                 },
                 border: Border {
-                    radius: 12.into(),
+                    radius: 10.into(),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -158,4 +160,96 @@ pub fn input_style(
         radius: 10.into(),
     };
     style
+}
+
+pub enum Illustration {
+    Search(f32),
+    Case(f32),
+    Success,
+}
+
+pub fn showcase<'a>(
+    title: String,
+    subtitle: &str,
+    over_ear: bool,
+    animation: Option<Illustration>,
+) -> Element<'a, Message> {
+    let picture = if over_ear {
+        iced::widget::svg(iced::widget::svg::Handle::from_memory(
+            include_bytes!("../../assets/ui/max.svg").as_slice(),
+        ))
+    } else {
+        headphones()
+    };
+    let mut layers = iced::widget::stack![picture.width(208).height(106)];
+    if let Some(Illustration::Search(phase)) = animation {
+        let mut rings = String::from(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="208" height="106" viewBox="0 0 208 106" fill="none" stroke="#739fff" stroke-width="2">"##,
+        );
+        for offset in [0., 0.5] {
+            let t = (phase + offset) % 1.;
+            for x in [36, 172] {
+                rings.push_str(&format!(
+                    r#"<circle cx="{x}" cy="52" r="{}" opacity="{}"/>"#,
+                    16. + t * 34.,
+                    1. - t
+                ));
+            }
+        }
+        rings.push_str("</svg>");
+        layers = iced::widget::stack![
+            iced::widget::svg(iced::widget::svg::Handle::from_memory(rings.into_bytes()))
+                .width(208)
+                .height(106),
+            layers
+        ];
+    }
+    let badge=match animation{
+        Some(Illustration::Case(phase))=>{
+            let brightness=0.5+0.5*(phase*std::f32::consts::TAU).sin();
+            Some(format!(r##"<defs><linearGradient id="lid"><stop stop-color="#bbc2d0"/><stop offset=".28" stop-color="#fff"/><stop offset=".9" stop-color="#e2e5ed"/><stop offset="1" stop-color="#b3baca"/></linearGradient></defs><path d="M34 48 H174 V66 Q174 104 138 104 H70 Q34 104 34 66Z" fill="url(#lid)"/><circle cx="104" cy="64" r="3" fill="#858999"/><circle cx="104" cy="64" r="3" fill="white" opacity="{brightness}"/>"##))
+        }
+        Some(Illustration::Success)=>Some(r##"<circle cx="104" cy="84" r="18" fill="#148764"/><path d="M95 84l6 6 12-13" fill="none" stroke="white" stroke-linecap="round" stroke-width="3"/>"##.to_string()),
+        _=>None
+    };
+    if let Some(shape) = badge {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="208" height="106">{shape}</svg>"#
+        );
+        layers = layers.push(
+            iced::widget::svg(iced::widget::svg::Handle::from_memory(svg.into_bytes()))
+                .width(208)
+                .height(106),
+        );
+    }
+    let mut content = column![layers].align_x(iced::Center).spacing(5);
+    content = content
+        .push(text(title).size(21).center())
+        .push(muted(subtitle).center());
+    container(content)
+        .padding(16)
+        .center_x(Length::Fill)
+        .style(|theme: &Theme| {
+            let colors = if theme.palette().background.r < 0.2 {
+                [0x313860, 0x523449, 0x372820]
+            } else {
+                [0xbfcefc, 0xf2e4fc, 0xffdbc0]
+            };
+            let mut gradient = iced::gradient::Linear::new(iced::Radians(2.15));
+            for (index, c) in colors.into_iter().enumerate() {
+                gradient = gradient.add_stop(
+                    index as f32 / 2.,
+                    Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8),
+                );
+            }
+            container::Style {
+                background: Some(Background::Gradient(gradient.into())),
+                border: Border {
+                    radius: 17.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        })
+        .into()
 }

@@ -166,9 +166,28 @@ async fn async_main(
         }
     };
 
-    let session = bluer::Session::new().await?;
-    let adapter = session.default_adapter().await?;
-    adapter.set_powered(true).await?;
+    // The desktop and tray may start before BlueZ or a USB adapter is ready.
+    // Retry just the adapter initialization, without registering the tray twice.
+    let adapter = loop {
+        let ready = async {
+            let session = bluer::Session::new().await?;
+            let adapter = session.default_adapter().await?;
+            adapter.set_powered(true).await?;
+            Ok::<_, bluer::Error>(adapter)
+        }
+        .await;
+        match ready {
+            Ok(adapter) => break adapter,
+            Err(error) if args.no_tray => return Err(error),
+            Err(error) => {
+                warn!("Waiting for Bluetooth: {error}");
+                let _ = ui_tx.send(BluetoothUIMessage::DiscoveryError(
+                    "Check your Bluetooth adapter and system service. Retrying automatically…".into(),
+                ));
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        }
+    };
 
     tokio::spawn(bluetooth::pairing::monitor(
         ui_tx.clone(),

@@ -10,6 +10,7 @@ pub enum BluetoothUIMessage {
     DiscoveryError(String),
     DiscoveryReady,
     OpenWindow,
+    TogglePanel,
     TrayReady(super::tray::TrayHandle),
     DeviceConnected(String),        // mac
     DeviceDisconnected(String),     // mac

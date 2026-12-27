@@ -30,18 +30,37 @@ pub fn battery_view(batteries: &[BatteryInfo]) -> Element<'_, Message> {
     for (component, label) in components {
         let battery = batteries.iter().find(|b| b.component == component);
         let known = battery.filter(|b| b.status != BatteryStatus::Disconnected && b.level <= 100);
-        let mut content = column![muted(label), text(battery_label(battery)).size(23)]
-            .spacing(8)
+        let mut content = column![muted(label), text(battery_label(battery)).size(19)]
+            .spacing(5)
             .align_x(Center);
         if let Some(b) = known {
-            content = content.push(progress_bar(0.0..=100.0, b.level as f32).girth(3));
+            content = content.push(progress_bar(0.0..=100.0, b.level as f32).girth(5).style(
+                move |theme: &iced::Theme| {
+                    let palette = theme.palette();
+                    progress_bar::Style {
+                        background: palette.text.scale_alpha(0.1).into(),
+                        bar: if b.level <= 20 {
+                            palette.danger
+                        } else {
+                            palette.primary
+                        }
+                        .into(),
+                        border: iced::Border {
+                            radius: 4.into(),
+                            ..Default::default()
+                        },
+                    }
+                },
+            ));
         }
-        content = content.push(muted(match known {
-            Some(b) if b.status == BatteryStatus::Charging => "Charging",
-            Some(_) => "Battery",
-            None => "Unavailable",
-        }));
-        cards = cards.push(card(content).width(Length::Fill));
+        match known {
+            Some(b) if b.status == BatteryStatus::Charging => {
+                content = content.push(muted("Charging"))
+            }
+            None => content = content.push(muted("Unavailable")),
+            _ => {}
+        }
+        cards = cards.push(card(content).padding(10).width(Length::Fill));
     }
     cards.into()
 }
@@ -54,24 +73,35 @@ pub fn controls<'a>(id: &'a str, state: &AirPodsState, busy: bool) -> Element<'a
             selected,
         )
     };
-    let mut second = row![mode(Mode::Adaptive)].spacing(8);
+    let over_ear = state
+        .battery
+        .iter()
+        .any(|b| b.component == BatteryComponent::Headphone);
+    let mut second = row![].spacing(8);
+    if !over_ear {
+        second = second.push(mode(Mode::Adaptive));
+    }
     if state.allow_off_mode {
         second = second.push(mode(Mode::Off));
     }
-    column![
+    let mut panel = column![
         text("Listening Mode").size(15),
         row![mode(Mode::NoiseCancellation), mode(Mode::Transparency)].spacing(8),
-        second,
-        setting(
+    ]
+    .spacing(8);
+    if !over_ear || state.allow_off_mode {
+        panel = panel.push(second);
+    }
+    if !over_ear {
+        panel = panel.push(setting(
             "Conversation Awareness",
             "Lower audio volume when you speak.",
             state.conversation_awareness_enabled,
             !busy,
-            move |v| Message::Run(id.into(), Command::Conversation(v))
-        )
-    ]
-    .spacing(8)
-    .into()
+            move |v| Message::Run(id.into(), Command::Conversation(v)),
+        ));
+    }
+    panel.into()
 }
 #[cfg(test)]
 mod tests {
