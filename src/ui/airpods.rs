@@ -14,6 +14,10 @@ pub fn battery_label(battery: Option<&BatteryInfo>) -> String {
         .unwrap_or_else(|| "—".into())
 }
 pub fn battery_view(batteries: &[BatteryInfo]) -> Element<'_, Message> {
+    battery_cards(batteries, false)
+}
+
+pub fn battery_cards(batteries: &[BatteryInfo], compact: bool) -> Element<'_, Message> {
     let components = if batteries
         .iter()
         .any(|b| b.component == BatteryComponent::Headphone)
@@ -26,6 +30,11 @@ pub fn battery_view(batteries: &[BatteryInfo]) -> Element<'_, Message> {
             (BatteryComponent::Case, "Case"),
         ]
     };
+    let has_status = components.iter().any(|(component, _)| {
+        !batteries.iter().any(|b| {
+            b.component == *component && b.status == BatteryStatus::NotCharging && b.level <= 100
+        })
+    });
     let mut cards = row![].spacing(8);
     for (component, label) in components {
         let battery = batteries.iter().find(|b| b.component == component);
@@ -53,6 +62,9 @@ pub fn battery_view(batteries: &[BatteryInfo]) -> Element<'_, Message> {
                 },
             ));
         }
+        if compact && known.is_none() {
+            content = content.push(iced::widget::Space::new().height(5));
+        }
         match known {
             Some(b) if b.status == BatteryStatus::Charging => {
                 content = content.push(muted("Charging"))
@@ -60,11 +72,28 @@ pub fn battery_view(batteries: &[BatteryInfo]) -> Element<'_, Message> {
             None => content = content.push(muted("Unavailable")),
             _ => {}
         }
-        cards = cards.push(card(content).padding(10).width(Length::Fill));
+        let battery_card = card(content).padding(10).width(Length::Fill);
+        // Reserve the status line for every card so charging never shifts the controls.
+        cards = cards.push(if compact && has_status {
+            battery_card.height(96)
+        } else if compact {
+            battery_card.center_y(96)
+        } else {
+            battery_card
+        });
     }
     cards.into()
 }
 pub fn controls<'a>(id: &'a str, state: &AirPodsState, busy: bool) -> Element<'a, Message> {
+    listening_controls(id, state, busy, false)
+}
+
+pub fn listening_controls<'a>(
+    id: &'a str,
+    state: &AirPodsState,
+    busy: bool,
+    compact: bool,
+) -> Element<'a, Message> {
     let mode = |value: Mode| {
         let selected = state.noise_control_mode.to_byte() == value.to_byte();
         action(
@@ -95,7 +124,11 @@ pub fn controls<'a>(id: &'a str, state: &AirPodsState, busy: bool) -> Element<'a
     if !over_ear {
         panel = panel.push(setting(
             "Conversation Awareness",
-            "Lower audio volume when you speak.",
+            if compact {
+                ""
+            } else {
+                "Lower audio volume when you speak."
+            },
             state.conversation_awareness_enabled,
             !busy,
             move |v| Message::Run(id.into(), Command::Conversation(v)),

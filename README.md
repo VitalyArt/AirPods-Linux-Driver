@@ -60,9 +60,16 @@ You can also pair and connect through your computer's Bluetooth settings. Select
 
 **Device settings.** Open **Device Settings** to allow the **Off** listening mode, rename supported headphones, or view device information.
 
-**System tray.** Click the tray icon for a compact panel with battery levels and listening controls. Select **Open** for the full window. Right-click for the system menu and Quit. Some Linux desktops only expose the system menu or require a tray extension.
+**System tray.** Click the icon to show or hide the quick panel. Its header shows the device and connection status. Check the charge, change listening modes or toggle Conversation Awareness where supported. Select **Open** for the full window. Press **Escape** or click outside the panel to dismiss it.
 
-<img src="docs/screenshots/panel.png" width="364" alt="Compact tray panel with charge levels and listening modes">
+Right-click to open the system menu. Use **Open Quick Panel** if your desktop only exposes the menu. You can also change listening modes directly in the menu, open the full application or quit. Your desktop controls the menu appearance and may require a tray extension.
+
+The panel requests a position near the icon when the desktop supplies usable coordinates. Without coordinates, it starts near the upper-right corner. Window placement depends on the compositor, particularly on Wayland.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/panel-dark.png">
+  <img src="docs/screenshots/panel.png" width="364" alt="Compact tray panel with charge levels and listening modes">
+</picture>
 
 **Switch or forget headphones.** Choose another device through **Devices**. To remove one, select **Device Settings → Forget device…** and confirm. This also removes its Bluetooth pairing; you will need to pair it again to use it.
 
@@ -74,7 +81,7 @@ Open **Settings** to adjust:
 
 - **Appearance:** choose a light or dark theme.
 - **Start at login:** launch minimized to the system tray. This is enabled on first launch; you can turn it off here.
-- **Battery text in tray:** show a percentage instead of the AirPods icon.
+- **Battery text in tray:** show the lowest available headphone charge as a number, excluding the case. A dash means the charge is unknown. A crossed-out icon means the headphones are disconnected. Amber indicates 20% or less and a green bolt takes priority while charging.
 - **Stem track controls:** double press to skip a track and triple press to go back. Turn this off if your desktop already handles these gestures.
 
 For AppImage, keep the file in a permanent location. If you move it, turn **Start at login** off and on again.
