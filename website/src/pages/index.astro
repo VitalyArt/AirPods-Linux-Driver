@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <title>AirPods for Linux</title>
+        <script is:inline>
+            let lang;
+            try {
+                lang = localStorage.getItem("airpods.lang");
+            } catch {}
+            location.replace(
+                (["ru", "en"].includes(lang)
+                    ? lang
+                    : navigator.language.startsWith("ru")
+                      ? "ru"
+                      : "en") +
+                    "/" +
+                    location.search +
+                    location.hash,
+            );
+        </script>
+    </head>
+    <body>
+        <a href="./en/">English</a> · <a href="./ru/">Русский</a>
+    </body>
+</html>

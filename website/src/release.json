@@ -1,0 +1,14 @@
+{
+  "tag": "v1.2.0",
+  "files": [
+    "airpods-driver-1.2.0-1.aarch64.rpm",
+    "airpods-driver-1.2.0-1.x86_64.rpm",
+    "airpods-driver-1.2.0-aarch64.AppImage",
+    "airpods-driver-1.2.0-aarch64.flatpak",
+    "airpods-driver-1.2.0-x86_64.AppImage",
+    "airpods-driver-1.2.0-x86_64.flatpak",
+    "airpods-driver_1.2.0_amd64.deb",
+    "airpods-driver_1.2.0_arm64.deb",
+    "SHA256SUMS"
+  ]
+}

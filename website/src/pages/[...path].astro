@@ -1,0 +1,322 @@
+---
+import "@fontsource-variable/inter";
+import "../style.css";
+import {
+    Download,
+    CirclePlay,
+    ArrowDown,
+    Globe,
+    Headphones,
+    AudioLines,
+    BatteryCharging,
+    MessageCircle,
+    ArrowUpRight,
+} from "lucide-react";
+import release from "../release.json";
+import Demo from "../components/Demo";
+import Packages from "../components/Packages";
+import Guide from "../components/Guide.astro";
+export function getStaticPaths() {
+    return ["ru", "en"].flatMap((lang) =>
+        ["", "download", "docs", "faq", "simulator"].map((page) => ({
+            params: { path: lang + (page ? "/" + page : "") },
+            props: { lang, page },
+        })),
+    );
+}
+const { lang, page } = Astro.props;
+const ru = lang === "ru",
+    t = (en: string, rus: string) => (ru ? rus : en);
+const base = import.meta.env.BASE_URL,
+    home = base + lang + "/",
+    repo = "https://github.com/VitalyArt/AirPods-Linux-Driver";
+const labels: Record<string, string> = {
+    simulator: t("Simulator", "Симулятор"),
+    docs: t("Guide", "Инструкции"),
+    faq: "FAQ",
+    download: t("Download", "Скачать"),
+};
+const description = t(
+    "Check battery levels, switch listening modes and control your AirPods from your Linux desktop.",
+    "Проверяйте заряд, меняйте режимы прослушивания и управляйте AirPods прямо из Linux.",
+);
+---
+
+<!doctype html>
+<html lang={lang}>
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <meta name="description" content={description} />
+        <title>{page?labels[page]+' · ':''}AirPods for Linux</title>
+        <link rel="icon" href={base + "icon.png"} />
+    </head>
+    <body>
+        <header>
+            <div class="wrap bar">
+                <a class="brand" href={home}>
+                    <img
+                        width="33"
+                        height="33"
+                        src={base + "icon.png"}
+                        alt=""
+                    />
+                    AirPods <span>for Linux</span>
+                </a>
+                <nav>
+                    <a href={home + "#features"}>
+                        {t("Features", "Возможности")}
+                    </a>
+                    {["simulator", "docs", "faq"].map((k) => (
+                        <a
+                            aria-current={k === page ? "page" : undefined}
+                            href={home + k + "/"}
+                        >
+                            {labels[k]}
+                        </a>
+                    ))}
+                </nav>
+                <div class="tools">
+                    <a
+                        id="lang"
+                        href={
+                            base +
+                            (ru ? "en" : "ru") +
+                            "/" +
+                            (page ? page + "/" : "")
+                        }
+                    >
+                        <Globe size={16} />
+                        {ru ? "EN" : "RU"}
+                    </a>
+                    <a aria-label="GitHub" href={repo}>
+                        <svg
+                            width="21"
+                            height="21"
+                            viewBox="0 0 24 24"
+                            fill="currentColor"
+                        >
+                            <path d="M12 .3a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2.2c-3.3.7-4-1.4-4-1.4-.6-1.4-1.4-1.8-1.4-1.8-1.1-.8.1-.8.1-.8 1.2.1 1.8 1.3 1.8 1.3 1.1 1.9 2.8 1.4 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.4-5.5-6a4.7 4.7 0 0 1 1.3-3.2c-.1-.3-.6-1.6.1-3.3 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0c2.3-1.5 3.3-1.2 3.3-1.2.7 1.7.2 3 .1 3.3a4.7 4.7 0 0 1 1.3 3.3c0 4.5-2.8 5.6-5.5 5.9.5.4.9 1.1.9 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .3" />
+                        </svg>
+                    </a>
+                </div>
+            </div>
+        </header>
+        <main>
+            {!page ? (
+                <>
+                    <section class="hero">
+                        <div class="wrap split">
+                            <div class="copy">
+                                <a
+                                    class="version"
+                                    href={repo + "/releases/latest"}
+                                >
+                                    <i />
+                                    {release.tag} <span>·</span>{" "}
+                                    {t("Stable release", "Стабильная версия")}
+                                </a>
+                                <h1>
+                                    AirPods.
+                                    <br />
+                                    <em>{t("On Linux.", "На Linux.")}</em>
+                                </h1>
+                                <p>{description}</p>
+                                <div class="actions">
+                                    <a class="btn" href={home + "download/"}>
+                                        <Download />
+                                        {t(
+                                            "Download for Linux",
+                                            "Скачать для Linux",
+                                        )}
+                                    </a>
+                                    <a
+                                        class="btn ghost"
+                                        href={home + "simulator/"}
+                                    >
+                                        <CirclePlay />
+                                        {t("Try demo", "Демо")}
+                                    </a>
+                                </div>
+                            </div>
+                            <div class="art">
+                                <div class="orbit"></div>
+                                <div id="scene">
+                                    <img
+                                        src={base + "poster.webp"}
+                                        alt="AirPods Pro"
+                                    />
+                                </div>
+                            </div>
+                            <a class="scroll" href="#features">
+                                <ArrowDown size={17} />
+                                {t("Explore features", "Возможности")}
+                            </a>
+                        </div>
+                    </section>
+                    <section id="features" class="wrap split block">
+                        <div>
+                            <small>
+                                {t("Quick panel", "Панель управления")}
+                            </small>
+                            <h2>{t("One click away.", "В один клик.")}</h2>
+                            <p>
+                                {t(
+                                    "Open the system tray to see each battery and change modes. Try the controls here.",
+                                    "Откройте панель в трее, чтобы проверить заряд и сменить режим. Попробуйте прямо здесь.",
+                                )}
+                            </p>
+                        </div>
+                        <Demo client:load ru={ru} home={home} />
+                    </section>
+                    <section class="dark">
+                        <div class="wrap grid block">
+                            {[BatteryCharging, AudioLines, MessageCircle].map(
+                                (Icon, i) => (
+                                    <div>
+                                        <Icon size={36} />
+                                        <h3>
+                                            {
+                                                [
+                                                    t(
+                                                        "Battery alerts",
+                                                        "Заряд",
+                                                    ),
+                                                    t(
+                                                        "Listening modes",
+                                                        "Режимы",
+                                                    ),
+                                                    t(
+                                                        "Conversation Awareness",
+                                                        "Распознавание разговора",
+                                                    ),
+                                                ][i]
+                                            }
+                                        </h3>
+                                        <p>
+                                            {
+                                                [
+                                                    t(
+                                                        "Get a desktop alert at 20% charge or below.",
+                                                        "Получайте уведомления при заряде 20% и ниже.",
+                                                    ),
+                                                    t(
+                                                        "Switch between noise cancellation, transparency and adaptive audio.",
+                                                        "Выбирайте шумоподавление, прозрачность или адаптивный режим.",
+                                                    ),
+                                                    t(
+                                                        "Let the volume drop automatically when you speak.",
+                                                        "Громкость автоматически снижается, когда вы говорите.",
+                                                    ),
+                                                ][i]
+                                            }
+                                        </p>
+                                    </div>
+                                ),
+                            )}
+                        </div>
+                    </section>
+                    <section class="wrap block">
+                        <small>{t("Compatibility", "Совместимость")}</small>
+                        <h2>AirPods, Pro & Max</h2>
+                        <p>
+                            {t(
+                                "The driver recognizes AirPods 1–4, AirPods 4 (ANC), Pro 1–2 and Max. Controls depend on model and firmware.",
+                                "Драйвер распознаёт AirPods 1–4, AirPods 4 (ANC), Pro 1–2 и Max. Функции зависят от модели и прошивки.",
+                            )}
+                        </p>
+                        <p>
+                            Ubuntu 24.04 · Fedora 43 · AppImage · Flatpak ·
+                            x86_64 / ARM64
+                        </p>
+                    </section>
+                    <section class="dark">
+                        <div class="wrap block">
+                            <small>{labels.simulator}</small>
+                            <h2>
+                                {t(
+                                    "Try three models.",
+                                    "Попробуйте три модели.",
+                                )}
+                            </h2>
+                            <a class="btn" href={home + "simulator/"}>
+                                <Headphones />
+                                {t("Open simulator", "Открыть симулятор")}
+                            </a>
+                        </div>
+                    </section>
+                    <div class="wrap block actions">
+                        <a class="btn" href={home + "download/"}>
+                            <Download />
+                            {labels.download}
+                        </a>
+                        <a href={home + "docs/"}>
+                            {labels.docs}
+                            <ArrowUpRight />
+                        </a>
+                    </div>
+                </>
+            ) : (
+                <div class="wrap sub">
+                    <h1>{labels[page]}</h1>
+                    {page === "simulator" ? (
+                        <Demo client:load full ru={ru} home={home} />
+                    ) : page === "download" ? (
+                        <Packages client:load ru={ru} />
+                    ) : (
+                        <Guide ru={ru} faq={page === "faq"} home={home} />
+                    )}
+                    {page !== "download" && (
+                        <a class="btn" href={home + "download/"}>
+                            <Download />
+                            {labels.download}
+                        </a>
+                    )}
+                </div>
+            )}
+        </main>
+        <footer>
+            <div class="wrap">
+                AirPods for Linux · <a href={repo}>GitHub</a> ·{" "}
+                {t(
+                    "Independent project, unaffiliated with Apple.",
+                    "Независимый проект, не связан с Apple.",
+                )}
+                <br />
+                3D ·{" "}
+                <a href="https://sketchfab.com/3d-models/airpods-pro-with-magsafe-charging-case-ios15-52e5f28b37f94f05b6c0768773137689">
+                    Airpods Pro With Magsafe Charging Case Ios15
+                </a>{" "}
+                by <a href="https://sketchfab.com/ely.haddad">polyman</a> ·{" "}
+                <a href="https://creativecommons.org/licenses/by/4.0/">
+                    CC BY 4.0
+                </a>{" "}
+                ·{" "}
+                {t(
+                    "Case removed, materials adapted",
+                    "Кейс удалён, материалы изменены",
+                )}
+            </div>
+        </footer>
+        <script>
+            const lang = document.querySelector<HTMLAnchorElement>("#lang")!;
+            lang.href += location.search + location.hash;
+            lang.onclick = () => {
+                try {
+                    localStorage.setItem(
+                        "airpods.lang",
+                        document.documentElement.lang === "ru" ? "en" : "ru",
+                    );
+                } catch {}
+            };
+            const scene = document.getElementById("scene");
+            if (
+                scene &&
+                !matchMedia("(prefers-reduced-motion: reduce)").matches
+            )
+                import("../scene")
+                    .then((m) => m.mount(scene))
+                    .catch(() => scene.classList.remove("ready"));
+        </script>
+    </body>
+</html>

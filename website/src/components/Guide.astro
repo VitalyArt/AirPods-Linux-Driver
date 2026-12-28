@@ -1,0 +1,131 @@
+---
+const { ru, faq, home } = Astro.props;
+const questions = ru
+    ? [
+          [
+              "Наушники не появляются в списке",
+              "Включите Bluetooth, поднесите наушники ближе и повторите сопряжение через системные настройки Bluetooth.",
+          ],
+          [
+              "Подключение есть, но звука нет",
+              "Выберите AirPods как устройство вывода звука в Linux и проверьте громкость.",
+          ],
+          [
+              "Почему нет заряда кейса?",
+              "Кейс передаёт заряд не всегда. Прочерк означает, что данных нет. Если заряд наушников не обновляется, переподключите их.",
+          ],
+          [
+              "Почему отсутствует режим?",
+              "Проверьте соединение, модель и прошивку. Обычные AirPods 4 не поддерживают шумоподавление. Управление слуховым аппаратом недоступно.",
+          ],
+          [
+              "Не вижу значка в трее",
+              "Включите поддержку системного трея в окружении рабочего стола. В GNOME может понадобиться расширение. Основное окно работает и без трея.",
+          ],
+          [
+              "AppImage сообщает об отсутствии FUSE",
+              "В папке загрузки запустите файл с параметром --appimage-extract-and-run. Например, ./имя-файла.AppImage --appimage-extract-and-run.",
+          ],
+          [
+              "Как обновить программу?",
+              "Откройте Settings → Updates → Check for updates. Оставьте Preview releases выключенным для стабильных обновлений.",
+          ],
+      ]
+    : [
+          [
+              "Why are my AirPods missing?",
+              "Turn on Bluetooth, bring your headphones closer and pair again through system Bluetooth settings.",
+          ],
+          [
+              "Connected but silent?",
+              "Choose AirPods as the Linux sound output and check volume.",
+          ],
+          [
+              "Why is the case battery missing?",
+              "The case does not always report its charge. A dash means no reading. Reconnect if the earbuds stop updating.",
+          ],
+          [
+              "Why is a mode unavailable?",
+              "Check the connection, model and firmware. Standard AirPods 4 lack noise cancellation. Hearing aid controls are unavailable.",
+          ],
+          [
+              "Where is the tray icon?",
+              "Enable system tray support in your desktop. GNOME may need an extension. The main window works without a tray.",
+          ],
+          [
+              "AppImage reports missing FUSE",
+              "Run the downloaded file with --appimage-extract-and-run, for example ./your-file.AppImage --appimage-extract-and-run.",
+          ],
+          [
+              "How do I update?",
+              "Open Settings → Updates → Check for updates. Keep Preview releases disabled for stable updates.",
+          ],
+      ];
+const steps = ru
+    ? [
+          [
+              "Выберите пакет",
+              "Для Ubuntu 24.04 выберите DEB, для Fedora 43 — RPM. Для запуска без установки подойдёт AppImage с glibc 2.39 или новее. Для Flatpak понадобится установленный Flatpak. Архитектуру покажет команда uname -m.",
+          ],
+          [
+              "Установите и запустите",
+              "Скачайте пакет и выполните команду со страницы загрузки в папке с файлом. Откройте Airpods Driver из меню приложений от обычного пользователя. AppImage запускайте напрямую. Для Flatpak можно выполнить flatpak run com.vitalyart.airpods-driver.",
+          ],
+          [
+              "Подключите AirPods",
+              "Включите Bluetooth. При первом запуске откроется мастер. Для следующей пары выберите Devices → Add device. Откройте кейс и включите режим сопряжения до белого мигания индикатора. На AirPods Max удерживайте кнопку управления шумом.",
+          ],
+          [
+              "Проверьте звук",
+              "Нажмите Start search → Pair или Connect → Open overview. Выберите AirPods в настройках вывода звука Linux. В трее можно проверить заряд и сменить режим. Автозапуск настраивается в Settings → Start at login.",
+          ],
+      ]
+    : [
+          [
+              "Choose a package",
+              "Use DEB on Ubuntu 24.04 or RPM on Fedora 43. AppImage runs without installing on glibc 2.39 or later. The Flatpak bundle requires Flatpak. Run uname -m to check CPU architecture.",
+          ],
+          [
+              "Install and launch",
+              "Download your package and run the command from the download page in the same folder. Open Airpods Driver from the applications menu as your regular user. Run AppImage directly. For Flatpak you can use flatpak run com.vitalyart.airpods-driver.",
+          ],
+          [
+              "Pair your AirPods",
+              "Enable Bluetooth. The wizard starts on first launch. For another pair choose Devices → Add device. Open the case and enter pairing mode until the light flashes white. On AirPods Max hold the noise control button.",
+          ],
+          [
+              "Check audio",
+              "Select Start search → Pair or Connect → Open overview. Set AirPods as your Linux sound output. Use the tray for battery and listening modes. Change startup behavior in Settings → Start at login.",
+          ],
+      ];
+---
+
+<section class="paper">
+    {faq
+        ? questions.map(([q, a]) => (
+              <details>
+                  <summary>{q}</summary>
+                  <p>{a}</p>
+              </details>
+          ))
+        : steps.map(([q, a], i) => (
+              <article>
+                  <h3>
+                      {i + 1}. {q}
+                  </h3>
+                  <p>{a}</p>
+                  {i === 0 && (
+                      <a href={home + "download/"}>
+                          {ru ? "Подобрать сборку" : "Find a package"} →
+                      </a>
+                  )}
+              </article>
+          ))}
+    {faq ? (
+        <a href="https://github.com/VitalyArt/AirPods-Linux-Driver/issues">
+            {ru ? "Сообщить о проблеме" : "Report an issue"} ↗
+        </a>
+    ) : (
+        <a href={home + "faq/"}>FAQ →</a>
+    )}
+</section>
