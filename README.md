@@ -2,6 +2,8 @@
 
 Check your AirPods battery, switch listening modes, and control your headphones from your Linux desktop.
 
+Visit the [AirPods for Linux website](https://vitalyart.github.io/AirPods-Linux-Driver/) to try the simulator, find a download for your system, or read the setup guide.
+
 <img src="docs/screenshots/device-light.png" width="370" alt="Overview in the light theme"> <img src="docs/screenshots/device-dark.png" width="370" alt="Overview in the dark theme">
 
 ## Features
